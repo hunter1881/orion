@@ -8,8 +8,8 @@ description: "Procedure for orchestrating work with subagents by stages (assignm
 It is the complement of the skill `orion:multi-agent-orchestration`. The model of each subagent is chosen with skill `orion:subagent-models`.
 
 Basis, consulted on 2026-11-11 and 2026-11-12:
-- Anthropic, «Building effective agents»: orchestrator-workers and evaluator-optimizer.
-- Anthropic, «How we built our multi-agent research system».
+- Anthropic, "Building effective agents": orchestrator-workers and evaluator-optimizer.
+- Anthropic, "How we built our multi-agent research system".
 - Claude Code documentation: sub-agents, memory, hooks and permissions.
 
 ## 1. The assignment (it is the only thing the subagent knows)
@@ -37,23 +37,23 @@ The subagent does not see the conversation, so the assignment carries everything
    - It first runs the tests of the touched area, and the full suite only once at the end.
    - Then it goes back to the **same** reviewer.
 **Task size (2026-11-20):** split work into tasks a worker finishes in about 15 minutes;
-- **Before sending any assignment, split it (decision 2026-11-20):** one task per family of findings or per independent piece (for example «close the 3 major findings» and «route the 4 unsafe writes through the write gate»), each to a **fresh** agent that starts from the stage state file. Reason, measured on the faster-render round 2 worker (Opus, one big task): its context grew from 49k to 216k tokens, 40 of 102 calls were searching code, US$ 5.7 API-equivalent. Expected saving of a split: a third to a half (an estimate until measured). Tag split tasks with `split` in the `note` of `RONDAS.csv` so the saving is measured, not assumed. Every worker brief carries a line `Task: N of M` or `Task: single, reason: <why>`; the `plugin hook `split_task_gate.py`` blocks a `software-engineer` launch without it (global since 2026-11-21).
+- **Before sending any assignment, split it (decision 2026-11-20):** one task per family of findings or per independent piece (for example "close the 3 major findings" and "route the 4 unsafe writes through the write gate"), each to a **fresh** agent that starts from the stage state file. Reason, measured on the faster-render round 2 worker (Opus, one big task): its context grew from 49k to 216k tokens, 40 of 102 calls were searching code, US$ 5.7 API-equivalent. Expected saving of a split: a third to a half (an estimate until measured). Tag split tasks with `split` in the `note` of `RONDAS.csv` so the saving is measured, not assumed. Every worker brief carries a line `Task: N of M` or `Task: single, reason: <why>`; the `plugin hook `split_task_gate.py`` blocks a `software-engineer` launch without it (global since 2026-11-21).
 - A worker may chain tasks only when they are small and share the same files; otherwise each task gets a fresh agent. The stage state file is kept current after each task; the orchestrator commits what was approved. A small project (one module, under ~500 lines) is one worker, not several stages.
 
 **One review per stage (decision 2026-11-16, to save time and tokens):**
-   - The reviewer checks the diff and the risky paths, and skips style («a reviewer asked to find problems always finds something»).
-   - «Approved with minor changes»: the orchestrator applies the minors itself and runs the area's tests. No new round.
+   - The reviewer checks the diff and the risky paths, and skips style ("a reviewer asked to find problems always finds something").
+   - "Approved with minor changes": the orchestrator applies the minors itself and runs the area's tests. No new round.
    - A second round only for blocking or major findings, and it measures only the fix.
    - **Round cap (decision 2026-11-20, from the rounds log):** a 3rd round only for a blocking or major finding of round 2, measuring only that fix. There is no 4th round: the orchestrator brings the user the choice (re-scope the task, change the model, or accept with a recorded risk). Data: round 3 found 4 blocking/major in 8 rounds; round 4 found 0 in 3 rounds for 0.64 M tokens.
    - This section is the only place for these review rules; rules and agents point here.
-5. **Before the approval counts**, a stage that changes what the product shows or sounds needs the full real output reviewed whole and seen by the user; a new command needs one real run on the user's machine (skill `orion:risk-levels`, «Real use before merge», with its evidence).
+5. **Before the approval counts**, a stage that changes what the product shows or sounds needs the full real output reviewed whole and seen by the user; a new command needs one real run on the user's machine (skill `orion:risk-levels`, "Real use before merge", with its evidence).
 6. **With the approval** the stage is integrated (workers and reviewers never commit; when and how changes are committed and pushed is set by the user in each environment; this plugin does not set or enforce it) and the project state is updated. Only then does the next stage start.
 
-**Rounds log (topic E of the audit, 2026-11-13):** when closing each round, of worker or of reviewer, the orchestrator adds a row to the project's rounds CSV (`ROUNDS.csv` or `docs/ROUNDS.csv`, or the path set in `.claude/orion.json` as `rounds_log`; if the project has none, create `ROUNDS.csv`). Columns: `date,stage,round,role,model,level,verdict,blocking,major,minor,red_green,tokens,duration_min,defects_after_approval,note,agent,tool_uses,mutants` (`agent` = the subagent id). It is the project's only cost log. The `rounds_reminder` hook also accepts the equivalent Spanish column names of older logs.
+**Rounds log (topic E of the audit, 2026-11-13):** when closing each round, of worker or of reviewer, the orchestrator adds a row to the project's rounds CSV (`ROUNDS.csv` or `docs/ROUNDS.csv`, or the path set in `.claude/orion.json` as `rounds_log`; if the project has none, create `ROUNDS.csv`). Columns: `date,stage,round,role,model,level,verdict,blocking,major,minor,red_green,tokens,duration_min,defects_after_approval,note,agent,tool_uses,mutants` (`agent` = the subagent id). It is the project's only cost log.
 - `tokens`, `duration_min` and `tool_uses` come from the hand-back notice, or from `python -I ${CLAUDE_SKILL_DIR}/../agent-cost-audit/scripts/round_usage.py <subagents folder> <agent id>`. Nothing is estimated: what is not known stays empty. Quote any `note` that contains a comma.
 - `mutants` = `detected/survivors` of the mutant pass of that round (worker at Medium, reviewer at High); empty if none ran.
-- Fixed values (new rows, checked by the SessionStart hook): `rol` worker, reviewer, orchestrator, visual-reviewer, scene-planner, user; `nivel` low, medium, high; `veredicto` delivered, approved, approved-with-minors, rejected, stopped.
-- **Defects after approval (2026-11-18: the column had stayed empty in 88 of 88 rows, because nothing asked for it after the approval).** Whenever a later stage, a visual gate or the user finds a defect in code or look that a stage already approved, the orchestrator adds it to that stage's approval row (count + one line in `note` with the commit that fixed it). When the next stage in the same area closes with none, it writes 0; and when the user approves a full render of an area, every approval of that area still empty gets 0. Empty means «not checked yet», 0 means «checked, none».
+- Fixed values (checked by the SessionStart hook): `role` worker, reviewer, orchestrator, visual-reviewer, user; `level` low, medium, high; `verdict` delivered, approved, approved-with-minors, rejected, stopped.
+- **Defects after approval (2026-11-18: the column had stayed empty in 88 of 88 rows, because nothing asked for it after the approval).** Whenever a later stage, a visual gate or the user finds a defect in code or look that a stage already approved, the orchestrator adds it to that stage's approval row (count + one line in `note` with the commit that fixed it). When the next stage in the same area closes with none, it writes 0; and when the user approves a full render of an area, every approval of that area still empty gets 0. Empty means "not checked yet", 0 means "checked, none".
 - In this project a SessionStart hook (`.claude/hooks/rounds_reminder.py`) lists finished rounds without a row and approvals still unchecked; clear that list before launching the next stage.
 
 If after two rounds the findings are still of the same family, the orchestrator changes the assignment: it asks to close the whole class, not the case.
@@ -61,7 +61,7 @@ If after two rounds the findings are still of the same family, the orchestrator 
 ## 3. Verify before believing
 - The orchestrator checks by itself at least one key number of each report, such as a hash, a test count or a restored file.
 - No stage is considered finished with red tests, with skipped checks or with references regenerated to cover up a difference.
-- A red-green that cannot be verified, because there is no snapshot of the previous code, is reported as «not verifiable». It is never taken as verified.
+- A red-green that cannot be verified, because there is no snapshot of the previous code, is reported as "not verifiable". It is never taken as verified.
 
 ## 4. Investigate when needed (Context7 and the web)
 **Yes:**

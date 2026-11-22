@@ -57,7 +57,6 @@ Reading:
   - Opus scope in `subagent-models.md`;
   - the unattended-run exception was added to both software-engineer agents;
   - the old-engine retirement wording in the original project (software.md and both software agents).
-- Still open: the duplicate-drift rows, `scene-planner` (it needs the current CLI verified first), and `machine-setup` listing a missing CLAUDE.md.
 
 ## Benchmark 2 (2026-11-21)
 - Setup: harder spec (journal and undo), 2 runs per mode, sealed exam (39 tests), 70 neutral attacks written before the runs, the same simulated approver for both methods.

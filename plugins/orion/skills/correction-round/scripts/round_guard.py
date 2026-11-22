@@ -912,7 +912,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Test output can carry any character (e.g. Spanish accents); a cp1252 console must not crash the report.
+    # Test output can carry any character (e.g. accented characters); a cp1252 console must not crash the report.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")

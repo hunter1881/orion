@@ -22,14 +22,14 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
 |---|---|---|---|
 | Blocking or major finding that changes behavior (bug, security, data, cache, concurrency) | Mandatory, one per finding | Yes | Yes |
 | Minor finding that changes behavior | Recommended; the reviewer verifies at least one | Yes | Yes |
-| New feature | Does not apply (there is no «before»); mutants are used | Yes | Yes |
+| New feature | Does not apply (there is no "before"); mutants are used | Yes | Yes |
 | Documentation, style or names | No | — | Yes |
 
 ## Who does what
 **Orchestrator:**
 - Before sending the corrections, runs `snapshot <stage>-r<N>`, which saves the code as delivered by round N.
 - Gives the worker and the reviewer the ref, the commit id of the snapshot and the digest of the seal.
-- If there is no snapshot, the red of that round is **«not verifiable»** and it is said so. It is not reconstructed or invented.
+- If there is no snapshot, the red of that round is **"not verifiable"** and it is said so. It is not reconstructed or invented.
 
 **Reviewer**, when closing each review:
 - Saves that round's scripts in its own subfolder, `<attacks>/<stage>-r<N>/`.
@@ -37,12 +37,12 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
 - For a new version it uses `seal --reason "..." --accept <archivo>`, once for each changed or missing file it reviewed. Without `--accept`, `seal` refuses to cover up changes made by others.
 
 **Worker:**
-1. **Never runs `snapshot` or `seal`.** If no snapshot was given, its red is «not verifiable».
+1. **Never runs `snapshot` or `seal`.** If no snapshot was given, its red is "not verifiable".
 2. Reproduces each finding with the reviewer's script, **as is**. If the script is wrong, it does not edit it: it writes the reason and leaves the proposed version in its own folder.
 3. Writes the regression test, fixes and runs `red-green --base <round>`.
    - `--expect` is the message, value or detail that **only this defect** produces, for example `"STALE ENTRY KEPT"` or `"-1 != 5"`.
    - The tool rejects a generic pattern (`AssertionError`, `Error`, `FAILED`…).
-   - If the pattern appears only in the code that the traceback prints, the result is «AMBIGUOUS REASON».
+   - If the pattern appears only in the code that the traceback prints, the result is "AMBIGUOUS REASON".
 4. Runs the tests of the touched area and, at the end, the full suite once.
 5. Runs `assert-diff --base <round>` and declares each line that comes out.
 6. Delivers these two tables:
@@ -61,7 +61,7 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
 
 ## Rejection cases (the agents refer here)
 - A fix test gives NOT RED, RED FOR ANOTHER REASON or AMBIGUOUS REASON.
-- A «not verifiable» red is presented as verified.
+- A "not verifiable" red is presented as verified.
 - `verify` fails and the change is not the reviewer's.
 - `assert-diff` lists something undeclared, or declared without a technical justification showing that the behavior is still covered.
 
@@ -91,10 +91,10 @@ It is conservative on purpose: **any change in test code that already existed is
   - `return`, `raise` or `skip` before the first assertion;
   - deleted tests;
   - module-level or class-level code changed (constants, marks);
-  - any other change in the body of an existing test, such as wrapping it in `try` or `if`, which comes out as «TEST CODE CHANGED»;
+  - any other change in the body of an existing test, such as wrapping it in `try` or `if`, which comes out as "TEST CODE CHANGED";
   - in new code, even if it is a new file: a `conftest.py`, module-level code, a `pytest_*` hook, an `autouse` fixture and a fixture that takes the name of one that already existed.
 - **JS/TS and C#**: each removed or changed line of an existing test file.
-- **Always:** test files renamed, moved or deleted; non-code references changed (golden, data); and any change in the whole test configuration section: `[tool.pytest.*]` and the `pytest11` entries of `pyproject.toml`, `[pytest]` or `[tool:pytest]` of `pytest.ini`, `tox.ini` and `setup.cfg`, and the `jest`, `vitest` or `scripts.test` keys of `package.json`. The whole section is compared, without a list of «dangerous» keys.
+- **Always:** test files renamed, moved or deleted; non-code references changed (golden, data); and any change in the whole test configuration section: `[tool.pytest.*]` and the `pytest11` entries of `pyproject.toml`, `[pytest]` or `[tool:pytest]` of `pytest.ini`, `tox.ini` and `setup.cfg`, and the `jest`, `vitest` or `scripts.test` keys of `package.json`. The whole section is compared, without a list of "dangerous" keys.
 - **Outside its scope:** thresholds that live outside the tests, such as `config/`. Those are reviewed with `git diff <snapshot> -- config/`.
 
 ## Honest limits
@@ -103,12 +103,12 @@ It is conservative on purpose: **any change in test code that already existed is
   - a helper in another module that stops verifying something only appears if that module is under a tests folder;
   - it does not follow imports to modules outside the tests that patch something when imported;
   - it does not recognize state-changing calls written with dunder names (`mod.__setattr__(...)`).
-- **New configuration file:** any of the list (for example `pytest.toml`, which pytest 9 reads natively) comes out as «TEST CONFIG ADDED», because it can change which one pytest uses.
+- **New configuration file:** any of the list (for example `pytest.toml`, which pytest 9 reads natively) comes out as "TEST CONFIG ADDED", because it can change which one pytest uses.
 - **`--expect` only searches in the lines where a Python runner reports the failure:**
   - the `E` lines of pytest;
-  - what comes after « - » in the `FAILED` lines;
+  - what comes after " - " in the `FAILED` lines;
   - the exception lines (`XxxError: …`).
 
-  The printed code, the captured output, the headers and the file names never count. That is why **red-green only works with Python runners** (pytest, unittest): Jest or dotnet put the detail indented and give «RED FOR ANOTHER REASON», which fails on the safe side. A test that deliberately prints a line shaped like an exception could fool it; the reviewer reads `old_tail`.
+  The printed code, the captured output, the headers and the file names never count. That is why **red-green only works with Python runners** (pytest, unittest): Jest or dotnet put the detail indented and give "RED FOR ANOTHER REASON", which fails on the safe side. A test that deliberately prints a line shaped like an exception could fool it; the reviewer reads `old_tail`.
 - **A nested repo** inside the tree makes the snapshot refuse, because it would save only a pointer. For already registered submodules the commit is saved, not the content.
 - **The seal** detects changes, it does not prevent them. It covers errors of an agent, not someone who also changes the digest in the message.

@@ -20,7 +20,7 @@ def run(script, payload, env=None, args=()):
 
 @pytest.mark.parametrize('agent,path,rc', [
     ('orion:architecture-reviewer', '.claude/agent-memory/architecture-reviewer/MEMORY.md', 0),
-    ('orion:architecture-reviewer', '.cache/revisor/a1.py', 0),
+    ('orion:architecture-reviewer', '.cache/reviewer/a1.py', 0),
     ('architecture-reviewer', '.tmp/x.py', 0),
     ('orion:architecture-reviewer', 'src/app.py', 2),
     ('orion:architecture-reviewer', '../outside.txt', 2),

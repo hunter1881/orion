@@ -596,7 +596,7 @@ class AssertDiffTests(RepoCase):
         self.assert_found("TEST FILE MOVED")
 
     def test_a_non_ascii_path(self):
-        target = self.repo / "pkg" / "test_sección.py"
+        target = self.repo / "pkg" / "test_naïve_ü.py"
         target.parent.mkdir()
         target.write_text("def test_a():\n    assert 1 == 1\n", encoding="utf-8")
         run_git(self.repo, "add", "-A")
@@ -605,7 +605,7 @@ class AssertDiffTests(RepoCase):
         target.write_text("def test_a():\n    pass\n", encoding="utf-8")
         code, out = self.guard("assert-diff", "--base", "r1")
         self.assertEqual(code, 1, out)
-        self.assertIn("test_sección.py", out)
+        self.assertIn("test_naïve_ü.py", out)
 
     def test_a_regenerated_golden_reference(self):
         golden = self.repo / "tests" / "golden" / "frame.png"

@@ -63,14 +63,12 @@ python -m pytest hooks/tests skills/correction-round/scripts -q
 **Commits, pushes and their permissions belong to each environment.** The plugin never blocks, gates or logs a commit or a push. If you want protections such as asking before `git push --force` or requiring a review trailer, configure them in that machine's or repo's own settings and hooks.
 
 ## Rounds log reminder
-`rounds_reminder.py` reads `ROUNDS.csv` or `docs/ROUNDS.csv` (English or Spanish column names). Optional `.claude/orion.json`:
+`rounds_reminder.py` reads `ROUNDS.csv` or `docs/ROUNDS.csv`. Optional `.claude/orion.json`:
 ```json
 {
   "rounds_log": "path/to/rounds.csv",
-  "rounds_tracked_agents": ["my-extra-agent"],
-  "rounds_fixed_values_from": "YYYY-MM-DD"
+  "rounds_tracked_agents": ["my-extra-agent"]
 }
 ```
 - `rounds_log` sets another log location.
 - `rounds_tracked_agents` adds subagent types to watch, besides the worker and the reviewer.
-- `rounds_fixed_values_from` turns on the fixed English values check (role, level, verdict) for a log with Spanish columns. It is always on, from the first date, for a log with English columns.

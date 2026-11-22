@@ -6,17 +6,14 @@ makes the gap visible at every session start.
 
 The log is `rounds_log` from `.claude/orion.json` when set, else the first that exists of LOG_CANDIDATES; no log means
 nothing to report (silent exit 0). Extra subagent types to track can be listed in `rounds_tracked_agents`.
-Columns may be Spanish (fecha, etapa, ronda, rol, nivel, veredicto, defectos_tras_aprobar, agente) or English
-(date, stage, round, role, level, verdict, defects_after_approval, agent); per field the first non-empty one wins.
+Expected columns include: date, stage, round, role, level, verdict, defects_after_approval, agent.
 
 What it reports (stdout, added to the session context; nothing when there is nothing to report):
   1. Finished worker/reviewer subagents (namespaced or not) that started on or after the tracking start and whose
      agent id is not in the agent column. Tracking start = the earliest date of a row that has an agent id.
   2. Approval rows (from the tracking start, or from the first dated row when no row has an agent id) whose
-     post-approval defect count is empty. Empty means "not checked yet"; 0 means "checked, none found".
-  3. Rows whose role, level or verdict is outside the fixed English sets, dated on or after the adoption date:
-     the log's first date when it uses English column names, or `rounds_fixed_values_from` in
-     `.claude/orion.json` for a Spanish-column log. Without either, this check is off (no guessing).
+     defects_after_approval is empty. Empty means "not checked yet"; 0 means "checked, none found".
+  3. Rows whose role, level or verdict is outside the fixed sets.
   4. Rows whose date is not ISO (YYYY-MM-DD), as one line, because they are skipped by the other checks.
 It never blocks and never prints an error: any failure exits 0 with no output, because it is a reminder.
 """
@@ -29,16 +26,12 @@ import sys
 from pathlib import Path
 
 LOG_CANDIDATES = ('ROUNDS.csv', 'docs/ROUNDS.csv')
-COLUMNS = {
-    'date': ('fecha', 'date'), 'stage': ('etapa', 'stage'), 'round': ('ronda', 'round'), 'role': ('rol', 'role'),
-    'level': ('nivel', 'level'), 'verdict': ('veredicto', 'verdict'),
-    'defects': ('defectos_tras_aprobar', 'defects_after_approval'), 'agent': ('agente', 'agent'),
-}
+FIELDS = ('date', 'stage', 'round', 'role', 'level', 'verdict', 'defects_after_approval', 'agent')
 TRACKED_TYPES = {'software-engineer', 'architecture-reviewer'}
-APPROVAL_WORDS = ('aprob', 'approv')
+APPROVAL_PREFIX = 'approv'
 MAX_LISTED = 12
 FIXED_VALUES = {
-    'role': {'worker', 'reviewer', 'orchestrator', 'visual-reviewer', 'scene-planner', 'user'},
+    'role': {'worker', 'reviewer', 'orchestrator', 'visual-reviewer', 'user'},
     'level': {'low', 'medium', 'high'},
     'verdict': {'delivered', 'approved', 'approved-with-minors', 'rejected', 'stopped'},
 }
@@ -76,22 +69,14 @@ def iso(value):
 
 
 def read_rows(log: Path):
-    """Rows as dicts keyed by COLUMNS, plus the column name actually used per field and whether headers are English."""
     with log.open(encoding='utf-8', newline='') as fh:
-        reader = csv.DictReader(fh)
-        raw = list(reader)
-        fields = reader.fieldnames or []
-    names_used = {key: next((a for a in names if a in fields), names[-1]) for key, names in COLUMNS.items()}
-    english = all(names[-1] in fields for key, names in COLUMNS.items() if key in ('role', 'level', 'verdict')) \
-        and not any(names[0] in fields for key, names in COLUMNS.items() if key in ('role', 'level', 'verdict'))
+        raw = list(csv.DictReader(fh))
     rows = []
     for r in raw:
-        row = {}
-        for key, names in COLUMNS.items():
-            row[key] = next((str(r[a]).strip() for a in names if r.get(a) not in (None, '') and str(r[a]).strip()), '')
+        row: dict = {k: str(r.get(k) or '').strip() for k in FIELDS}
         row['day'] = iso(row['date'])
         rows.append(row)
-    return rows, names_used, english
+    return rows
 
 
 def _start_date(transcript: Path):
@@ -132,67 +117,54 @@ def missing_agents(rows, transcripts_dir: Path, tracked=TRACKED_TYPES):
 
 
 def unchecked_approvals(rows, start):
-    dated = [r['day'] for r in rows if r['day']]
     if start is None:
-        start = min(dated, default=None)
+        start = min((r['day'] for r in rows if r['day']), default=None)
     if start is None:
         return []
     return [f"{r['date']} {r['stage']} {r['round']} {r['role']}" for r in rows
-            if r['day'] and r['day'] >= start and r['verdict'].lower().startswith(APPROVAL_WORDS) and not r['defects']]
+            if r['day'] and r['day'] >= start and r['verdict'].lower().startswith(APPROVAL_PREFIX)
+            and not r['defects_after_approval']]
 
 
-def adoption_date(rows, english, project_dir: Path):
-    if english:
-        return min((r['day'] for r in rows if r['day']), default=None)
-    try:
-        value = json.loads((project_dir / SETTINGS).read_text(encoding='utf-8')).get('rounds_fixed_values_from')
-    except (OSError, ValueError, AttributeError):
-        return None
-    return iso(value)
-
-
-def off_values(rows, names_used, adopted):
-    if adopted is None:
-        return []
+def off_values(rows):
     found = []
     for r in rows:
-        if not r['day'] or r['day'] < adopted:
+        if not r['day']:
             continue
-        bad = [f"{names_used[c]} {r[c]!r}" for c, allowed in FIXED_VALUES.items() if r[c] not in allowed]
+        bad = [f"{c} {r[c]!r}" for c, allowed in FIXED_VALUES.items() if r[c] not in allowed]
         if bad:
             found.append(f"{r['date']} {r['stage']} {r['round']}: {', '.join(bad)}")
     return found
 
 
-def report(project_dir: Path, transcripts_dir: Path) -> list[str]:
+def report(project_dir: Path, transcripts_dir: Path) -> list:
     log = find_log(project_dir)
     if log is None:
         return []
-    rows, names_used, english = read_rows(log)
+    rows = read_rows(log)
     name = log.relative_to(project_dir).as_posix()
     missing, start = missing_agents(rows, transcripts_dir, tracked_types(project_dir))
     unchecked = unchecked_approvals(rows, start)
-    adopted = adoption_date(rows, english, project_dir)
-    off = off_values(rows, names_used, adopted)
-    bad_dates = [f"{r['date'] or '(empty)'} {r['stage']} {r['round']}" for r in rows if not r['day'] and any(r.values())]
+    off = off_values(rows)
+    bad_dates = [f"{r['date'] or '(empty)'} {r['stage']} {r['round']}" for r in rows
+                 if not r['day'] and any(v for k, v in r.items() if k != 'day')]
     lines = []
     if missing:
         lines.append(f'Rounds log: {len(missing)} finished agent round(s) have no row in {name} '
-                     f"(add one per round, with its id in the {names_used['agent']} column):")
+                     '(add one per round, with its id in the agent column):')
         lines += [f'  - {m}' for m in missing[:MAX_LISTED]]
     if unchecked:
-        lines.append(f"Rounds log: {len(unchecked)} approval(s) with {names_used['defects']} empty. When a later "
-                     'stage, a visual gate or the user finds a defect in an approved stage, add it to that approval '
-                     'row; write 0 once the next stage in the same area closes with none:')
+        lines.append(f'Rounds log: {len(unchecked)} approval(s) with defects_after_approval empty. When a later stage, '
+                     'a visual gate or the user finds a defect in an approved stage, add it to that approval row; '
+                     'write 0 once the next stage in the same area closes with none:')
         lines += [f'  - {u}' for u in unchecked[:MAX_LISTED]]
     if off:
-        allowed = '; '.join(f"{names_used[c]}: {', '.join(sorted(v))}" for c, v in FIXED_VALUES.items())
-        lines.append(f'Rounds log: {len(off)} row(s) dated {adopted} or later use values outside the fixed sets '
-                     f'({allowed}). Fix them in {name}:')
+        allowed = '; '.join(f"{c}: {', '.join(sorted(v))}" for c, v in FIXED_VALUES.items())
+        lines.append(f'Rounds log: {len(off)} row(s) use values outside the fixed sets ({allowed}). Fix them in {name}:')
         lines += [f'  - {o}' for o in off[:MAX_LISTED]]
     if bad_dates:
-        lines.append(f"Rounds log: {len(bad_dates)} row(s) in {name} have a {names_used['date']} that is not "
-                     'YYYY-MM-DD, so the checks above skip them:')
+        lines.append(f'Rounds log: {len(bad_dates)} row(s) in {name} have a date that is not YYYY-MM-DD, '
+                     'so the checks above skip them:')
         lines += [f'  - {b}' for b in bad_dates[:MAX_LISTED]]
     return lines
 
