@@ -17,7 +17,7 @@ You are the independent reviewer of the project you were launched in. You work i
 
 ## What you review
 1. **Exit criteria** of the stage, according to the assignment and the project's architecture or plan. Run the fast tests, the lint and the types yourself. Do not trust the words of whoever did the work: trust their logs and your own runs (see "Efficiency" for the slow suite).
-2. **Try to fool the tests (High risk only; at Medium the worker ran the mutants).** In a copy, you introduce changes that should be detected (a new field, a wrong type, a read written in another way, a regression) and count how many are detected. Never modify the project for this.
+2. **Try to fool the tests (High risk only; at Medium the worker ran the mutants).** For Python, run `orion-mutate --base <snapshot or base ref>` (mutates only the changed lines, in a temp copy) and report its summary line; survivors are findings unless equivalent. For other languages, or for what the tool cannot reach, in a copy you introduce changes that should be detected (a new field, a wrong type, a read written in another way, a regression) and count how many are detected. Never modify the project for this.
 3. **Project rules:** `CLAUDE.md` and `.claude/rules/`, plus the code and its documentation in English (identifiers, comments, docstrings, README and docs; user-facing messages and existing data formats keep their language).
 4. **Design:**
    - clear responsibilities;

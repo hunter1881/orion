@@ -1,0 +1,8 @@
+#!/bin/sh
+# orion-mutate: mutation testing of the changed Python lines. Implementation: hooks/orion_mutate.py.
+# Prefers `python` (on Windows `python3` may be the Microsoft Store stub), else `python3`.
+here=$(dirname "$0")
+if command -v python >/dev/null 2>&1; then
+  exec python -I "$here/../hooks/orion_mutate.py" "$@"
+fi
+exec python3 -I "$here/../hooks/orion_mutate.py" "$@"

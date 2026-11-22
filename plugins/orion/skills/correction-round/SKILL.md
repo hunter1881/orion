@@ -58,6 +58,7 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
 2. For each blocking or major finding, runs `red-green` itself and compares the base commit with the one the orchestrator passed.
 3. Reads each new test: it has to go through the real path and not just confirm that something new exists.
 4. Runs `assert-diff` and compares with the declared table.
+5. Mutants of the fix (High risk: the reviewer runs them, once; at Medium the worker already did): `orion-mutate --base <snapshot ref>` (Python only), so only the lines the fix touched are mutated. Every survivor is a finding unless it is an equivalent mutant, which is named as such. Exit 2 "tests import the project, not the copy" is a finding about the project's test setup, not a pass. Other languages: the project's own tool.
 
 ## Rejection cases (the agents refer here)
 - A fix test gives NOT RED, RED FOR ANOTHER REASON or AMBIGUOUS REASON.

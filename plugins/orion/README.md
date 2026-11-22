@@ -65,6 +65,7 @@ python -m pytest hooks/tests skills/correction-round/scripts -q
 ## Rounds log
 - `rounds_log.py` (PostToolUse on Agent, SubagentStop) appends one row per finished worker or reviewer with the measured fields: date, role, model, agent id, tokens (the context of the final request, as `totalTokens`), minutes and tool uses. One row per agent id; append-only under a lock file.
 - `orion-round <agent-id> --stage S --round N --level L --verdict V ...` (in `bin/`, with a `.cmd` shim for Windows) sets the judgment fields of that row; each option replaces its field. `orion-round --set-defects <agent-id> N` records defects found later. Run `orion-round --help` for all options.
+- `orion-mutate --base <git ref>` (in `bin/`, with a `.cmd` shim) mutates only the Python lines changed since the ref, in a temp copy, and prints `mutants=N killed=K survived=S timeout=T seconds=X` plus one line per survivor. Run `orion-mutate --help`. Before any test runs it checks that the tests import the copy, not the project. Accepted residuals, caught after one normal test run (exit 2, files named) but not prevented: a namespace package nothing can resolve, an import hook registered by the project's `conftest.py`, and a pytest plugin loaded through `-p` or `addopts`.
 - `rounds_reminder.py` (SessionStart) lists finished rounds without a row and approvals not yet checked.
 - Design and threat table: `docs/ROUNDS_LOG.md`.
 

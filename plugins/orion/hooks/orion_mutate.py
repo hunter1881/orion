@@ -1,0 +1,836 @@
+"""orion-mutate: mutation testing of only the Python lines changed since a git ref (standard library only).
+
+  orion-mutate --base <git ref> [--per-line N] [--timeout-factor F] [--min-timeout S] [--test-command "..."]
+               [--json out.json] [--paths GLOB ...]
+
+Method (Google, "Practical Mutation Testing at Scale", IEEE TSE 2021): mutate only the lines added or changed
+between --base and the working tree, skip arid lines (logging, print, docstrings, imports, f-strings), and cap the
+mutants per line (default 2, or `mutants_per_line` in .claude/orion.json), choosing operators in priority order:
+comparison, boolean, arithmetic sign, constant boundary, return value, negated if, removed call statement.
+
+Safety: the project is never written. The working tree (tracked and untracked, not ignored files; links and
+junctions are skipped) is copied once to a disposable folder in the system temp folder; each mutant is written into
+that copy, tested, and restored. The copy is removed at the end without following links or junctions.
+The baseline (no mutation) must be green first; if not, the run stops with exit code 1.
+Guards against the tests importing or writing the project instead of the copy: (1) before any test runs, each
+module to mutate must resolve inside the copy in the tests' own environment; (2) a canary breaks the module in the
+copy and the tests must load it; (3) a tripwire compares the project's files before and after each test run.
+Accepted residuals, caught but not prevented (exit 2, the files are named, after ONE test run, which equals one
+normal run of the project's own suite): a namespace package that nothing can resolve by name, an import hook
+registered by the project's conftest.py, and a pytest plugin loaded through `-p` or `addopts`.
+
+Output: `mutants=N killed=K survived=S timeout=T seconds=X` (killed includes timeouts: a mutant that hangs the tests
+is detected), then one line per survivor: `file:line operator before -> after`.
+Exit codes: 0 finished (survivors do not change it) or nothing to mutate, 1 red baseline, 2 invalid use or no git.
+"""
+import argparse
+import ast
+import bisect
+import fnmatch
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+DEFAULT_PER_LINE = 2
+DEFAULT_TIMEOUT_FACTOR = 10.0
+DEFAULT_MIN_TIMEOUT_S = 10.0
+BASELINE_TIMEOUT_S = 1800
+SETTINGS = Path('.claude') / 'orion.json'
+SNIPPET_MAX = 60
+# Operators in priority order.
+OPERATORS = ('comparison', 'boolean', 'arithmetic', 'constant', 'return', 'negate-if', 'remove-call')
+PRIORITY = {name: i for i, name in enumerate(OPERATORS)}
+# Source extensions of other languages: reported as unsupported (documentation, data and config are ignored).
+OTHER_CODE_SUFFIXES = {'.js', '.jsx', '.ts', '.tsx', '.cs', '.java', '.go', '.rs', '.rb', '.php', '.c', '.cc', '.cpp',
+                       '.h', '.hpp', '.kt', '.swift', '.scala', '.sh', '.ps1'}
+ARID_CALL_NAMES = {'print', 'logging', 'logger', 'log', 'warnings'}
+SKIP_DIRS = {'__pycache__', '.git', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
+COMPARE_SWAP = {ast.Lt: (b'<', b'<='), ast.LtE: (b'<=', b'<'), ast.Gt: (b'>', b'>='), ast.GtE: (b'>=', b'>'),
+                ast.Eq: (b'==', b'!='), ast.NotEq: (b'!=', b'==')}
+ARITH_SWAP = {ast.Add: (rb'\+', b'-'), ast.Sub: (rb'-', b'+'), ast.Mult: (rb'\*', b'/'), ast.Div: (rb'/', b'*')}
+AUG_SWAP = {ast.Add: (rb'\+=', b'-='), ast.Sub: (rb'-=', b'+=')}
+
+
+class UsageError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------- git and files
+
+def git(root, *args, check=True):
+    done = subprocess.run(['git', '--literal-pathspecs', '-C', str(root), '-c', 'core.quotepath=false', *args],
+                          capture_output=True)
+    if check and done.returncode != 0:
+        raise UsageError('git ' + ' '.join(args[:2]) + ' failed: ' + done.stderr.decode('utf-8', 'replace').strip())
+    return done.stdout
+
+
+def project_root(start):
+    done = subprocess.run(['git', '-C', str(start), 'rev-parse', '--show-toplevel'], capture_output=True)
+    if done.returncode != 0:
+        raise UsageError('not inside a git repository (the changed lines come from git diff)')
+    return Path(done.stdout.decode('utf-8').strip())
+
+
+REPARSE_POINT = 0x400  # Windows FILE_ATTRIBUTE_REPARSE_POINT: symlinks, junctions, mount points, cloud placeholders
+
+
+def is_link(path):
+    """True for a symlink, a junction or any Windows reparse point (fail closed: never followed, never copied)."""
+    if os.path.islink(path) or (hasattr(os.path, 'isjunction') and os.path.isjunction(path)):
+        return True
+    try:
+        return bool(getattr(os.lstat(path), 'st_file_attributes', 0) & REPARSE_POINT)
+    except OSError:
+        return False
+
+
+def changed_lines(root, base):
+    """Return {relative posix path: set of changed line numbers, or None when the whole file is new}."""
+    if base.startswith('-') or '..' in base or git(root, 'rev-parse', '--verify', '--quiet', '--end-of-options',
+                                                  base + '^{commit}', check=False).strip() == b'':
+        raise UsageError(f'--base {base!r} is not a commit in this repository (a range or an option is not a ref)')
+    names = git(root, 'diff', '--name-only', '-z', '--no-renames', '--diff-filter=AMT', '--end-of-options',
+                base).split(b'\0')
+    result = {}
+    for raw in filter(None, names):
+        rel = raw.decode('utf-8')
+        patch = git(root, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--end-of-options', base,
+                    '--', rel)
+        lines = set()
+        for hunk in re.finditer(rb'^@@ -\S+ \+(\d+)(?:,(\d+))? @@', patch, re.M):
+            start = int(hunk.group(1))
+            count = 1 if hunk.group(2) is None else int(hunk.group(2))
+            lines.update(range(start, start + count))
+        result[rel] = lines
+    untracked = git(root, 'ls-files', '-z', '--others', '--exclude-standard').split(b'\0')
+    for raw in filter(None, untracked):
+        result.setdefault(raw.decode('utf-8'), None)
+    return result
+
+
+def is_test_path(rel):
+    parts = rel.split('/')
+    name = parts[-1]
+    return (name.startswith('test_') or name.endswith('_test.py') or name == 'conftest.py'
+            or any(p in ('tests', 'test') for p in parts[:-1]))
+
+
+# ---------------------------------------------------------------------------------------------- mutants
+
+class Mutant:
+    def __init__(self, rel, line, operator, start, end, before, after, column=0):
+        self.rel, self.line, self.operator, self.column = rel, line, operator, column
+        self.start, self.end, self.before, self.after = start, end, before, after
+        self.status = None  # killed | survived | timeout
+
+    def label(self):
+        return (f'{self.rel}:{self.line} {self.operator} {snippet(self.before)} -> {snippet(self.after)} '
+                f'(col {self.column})')
+
+
+def snippet(raw):
+    text = ' '.join(raw.decode('utf-8', 'replace').split())
+    return text if len(text) <= SNIPPET_MAX else text[:SNIPPET_MAX - 3] + '...'
+
+
+def is_arid_statement(node):
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return True
+    if isinstance(node, ast.Expr):
+        value = node.value
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            return True
+        if isinstance(value, ast.Call):
+            part = value.func  # walk the dotted chain only (a.b.c); arguments and call results are not part of it
+            while isinstance(part, ast.Attribute):
+                if part.attr.lower() in ARID_CALL_NAMES:
+                    return True
+                part = part.value
+            if isinstance(part, ast.Name) and part.id.lower() in ARID_CALL_NAMES:
+                return True
+    return False
+
+
+def is_text(node):
+    return isinstance(node, (ast.JoinedStr, ast.Constant)) and (
+        isinstance(node, ast.JoinedStr) or isinstance(node.value, (str, bytes)))
+
+
+def annotation_ids(tree):
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            for arg in args.posonlyargs + args.args + args.kwonlyargs + [args.vararg, args.kwarg]:
+                if arg is not None and arg.annotation is not None:
+                    found.add(id(arg.annotation))
+            if getattr(node, 'returns', None) is not None:
+                found.add(id(node.returns))
+        elif isinstance(node, ast.AnnAssign):
+            found.add(id(node.annotation))
+    return found
+
+
+class FileMutator:
+    """Finds the mutation candidates of one Python source (bytes), restricted to the changed lines."""
+
+    def __init__(self, rel, source, changed):
+        self.rel, self.src, self.changed = rel, source, changed
+        self.starts, total = [], 0
+        for chunk in source.splitlines(keepends=True):
+            self.starts.append(total)
+            total += len(chunk)
+        self.candidates = []
+
+    def off(self, line, col):
+        return self.starts[line - 1] + col
+
+    def span(self, node):
+        return self.off(node.lineno, node.col_offset), self.off(node.end_lineno, node.end_col_offset)
+
+    def line_of(self, offset):
+        return bisect.bisect_right(self.starts, offset)
+
+    def add(self, operator, start, end, after):
+        line = self.line_of(start)
+        if self.changed is not None and line not in self.changed:
+            return
+        column = start - self.starts[line - 1] + 1
+        self.candidates.append(Mutant(self.rel, line, operator, start, end, self.src[start:end], after, column))
+
+    def gap_match(self, left, right, pattern):
+        """Find an operator between two nodes (comments masked); return its absolute span or None."""
+        lo, hi = self.span(left)[1], self.span(right)[0]
+        gap = re.sub(rb'#[^\r\n]*', lambda m: b' ' * len(m.group()), self.src[lo:hi])
+        found = re.search(pattern, gap)
+        return (lo + found.start(), lo + found.end()) if found else None
+
+    def collect(self, tree):
+        skip = annotation_ids(tree)
+
+        def visit(node):
+            if id(node) in skip or isinstance(node, ast.JoinedStr) or is_arid_statement(node):
+                return
+            if hasattr(node, 'lineno') and hasattr(node, 'end_lineno'):
+                self.mutate(node)
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        visit(tree)
+
+    def mutate(self, node):
+        if isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            for i, op in enumerate(node.ops):
+                if type(op) in COMPARE_SWAP:
+                    old, new = COMPARE_SWAP[type(op)]
+                    found = self.gap_match(operands[i], operands[i + 1], re.escape(old))
+                    if found:
+                        self.add('comparison', *found, new)
+        elif isinstance(node, ast.BoolOp):
+            old, new = (rb'\band\b', b'or') if isinstance(node.op, ast.And) else (rb'\bor\b', b'and')
+            for left, right in zip(node.values, node.values[1:]):
+                found = self.gap_match(left, right, old)
+                if found:
+                    self.add('boolean', *found, new)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            start = self.span(node)[0]
+            self.add('boolean', start, start + 3, b'')
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            start = self.span(node)[0]
+            self.add('arithmetic', start, start + 1, b'')
+        elif isinstance(node, ast.BinOp) and type(node.op) in ARITH_SWAP and not (is_text(node.left) or is_text(node.right)):
+            pattern, new = ARITH_SWAP[type(node.op)]
+            found = self.gap_match(node.left, node.right, pattern)
+            if found:
+                self.add('arithmetic', *found, new)
+        elif isinstance(node, ast.AugAssign) and type(node.op) in AUG_SWAP and not is_text(node.value):
+            pattern, new = AUG_SWAP[type(node.op)]
+            found = self.gap_match(node.target, node.value, pattern)
+            if found:
+                self.add('arithmetic', *found, new)
+        elif isinstance(node, ast.Constant) and type(node.value) is int:
+            start, end = self.span(node)
+            if re.fullmatch(rb'\d+', self.src[start:end]):
+                self.add('constant', start, end, str(1 if node.value == 0 else 0 if node.value == 1
+                                                     else node.value + 1).encode())
+        elif isinstance(node, ast.Return) and node.value is not None:
+            value = node.value
+            if isinstance(value, ast.Constant) and isinstance(value.value, bool):
+                self.add('return', *self.span(value), b'False' if value.value else b'True')
+            elif not (isinstance(value, ast.Constant) and value.value is None):
+                self.add('return', *self.span(value), b'None')
+        elif isinstance(node, (ast.If, ast.While, ast.IfExp)):
+            start, end = self.span(node.test)
+            self.add('negate-if', start, end, b'not (' + self.src[start:end] + b')')
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            self.add('remove-call', *self.span(node), b'pass')
+
+
+def apply(source, mutant):
+    return source[:mutant.start] + mutant.after + source[mutant.end:]
+
+
+def mutants_for(rel, source, changed, per_line):
+    """Mutants of one file: at most per_line per line, operators in priority order, each one compiling."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return [], f'{rel}: does not parse, skipped'
+    finder = FileMutator(rel, source, changed)
+    finder.collect(tree)
+    by_line, seen = {}, set()
+    for mutant in sorted(finder.candidates, key=lambda m: (m.line, PRIORITY[m.operator], m.start)):
+        key = (mutant.start, mutant.end, mutant.after)
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen = by_line.setdefault(mutant.line, [])
+        if len(chosen) >= per_line:
+            continue
+        try:
+            compile(apply(source, mutant), rel, 'exec')
+        except (SyntaxError, ValueError):
+            continue
+        chosen.append(mutant)
+    return [m for line in sorted(by_line) for m in by_line[line]], None
+
+
+# ---------------------------------------------------------------------------------------------- tests and copy
+
+def safe_rmtree(path):
+    """Remove a folder or file without following symlinks or junctions: a link is removed itself, never its target."""
+    path = str(path)
+    if is_link(path):
+        _remove_link(path)
+        return
+    if not os.path.isdir(path):
+        _remove_file(path)
+        return
+    with os.scandir(path) as entries:
+        children = list(entries)
+    for entry in children:
+        if is_link(entry.path):
+            _remove_link(entry.path)
+        elif entry.is_dir(follow_symlinks=False):
+            safe_rmtree(entry.path)
+        else:
+            _remove_file(entry.path)
+    os.rmdir(path)
+
+
+REMOVE_ATTEMPTS = 5
+REMOVE_RETRY_S = 0.1
+WORK_PREFIX = 'orion-mutate-'
+WORK_MARKER = '.orion-mutate-work'
+
+
+def _remove_link(path):
+    try:
+        os.unlink(path)  # a symlink (file or folder link on POSIX)
+    except OSError:
+        os.rmdir(path)  # a junction or a folder symlink on Windows: removes the link only
+
+
+def _remove_file(path):
+    for attempt in range(REMOVE_ATTEMPTS):
+        try:
+            os.unlink(path)
+            return
+        except PermissionError:
+            if os.lstat(path).st_nlink > 1:
+                raise  # a hard link shares its read-only attribute with a file outside the copy: never clear it
+            try:
+                os.chmod(path, stat.S_IWRITE)  # read-only file
+            except OSError:
+                pass
+            if attempt == REMOVE_ATTEMPTS - 1:
+                raise
+            time.sleep(REMOVE_RETRY_S)  # a file held briefly by an antivirus or indexer on Windows
+
+
+def _chain(path):
+    """The path and all its ancestors, as written and as resolved."""
+    for start in (os.path.abspath(path), os.path.realpath(path)):
+        current = start
+        while True:
+            yield current
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+
+
+def same_file(a, b, on_error):
+    """File identity. A failed stat has no safe default, so the caller states it: True for an exclusion check
+    (refuse when unsure), False for a membership proof (accept only when proven)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return on_error
+
+
+def inside(child, parent, on_error=True):
+    """True when child is parent or lies under it, decided by file identity (aliases, 8.3 names, junctions,
+    subst drives and mixed case all resolve to the same file), not by comparing text. Fails CLOSED: when a path
+    cannot be examined it counts as inside, so the caller refuses (pass on_error=False to prove membership)."""
+    return any(same_file(candidate, parent, on_error) for candidate in _chain(child))
+
+
+def contained(child, parent):
+    """Text check that a path written by this tool stays under its destination (no `..` escape)."""
+    child, parent = os.path.normcase(os.path.abspath(child)), os.path.normcase(os.path.abspath(parent))
+    return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def refuse_alias_path(path):
+    """UNC and extended-length paths (\\\\?\\, \\\\localhost\\C$) are refused for the work base: fail closed."""
+    if str(path).startswith('\\\\'):
+        raise UsageError(f'the temp folder {str(path)!r} is a UNC or extended-length path; use a plain local path')
+
+
+def work_base(workdir=None):
+    """The folder that holds the disposable copy: --workdir / mutate_workdir, else the system temp folder."""
+    base = os.path.abspath(workdir) if workdir else tempfile.gettempdir()
+    refuse_alias_path(base)
+    if not os.path.isdir(base) or is_link(base):
+        raise UsageError(f'the work folder {base!r} must be an existing real folder (not a link)')
+    return base
+
+
+def create_work(root, base=None):
+    """Create the disposable folder; refuse a base that overlaps the project (a copy into itself).
+    Returns (work folder, the validated base that holds it)."""
+    base = work_base(base)
+    if inside(base, root):  # the project may live under the base; the base must not live in the project
+        raise UsageError('the temp folder overlaps the project; use --workdir or TMPDIR/TEMP outside it')
+    work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=base))
+    (work / WORK_MARKER).write_bytes(b'')
+    return work, base
+
+
+def remove_work(work, root, base=None):
+    """Delete the disposable folder, only if it is provably ours. Never raises: a leftover is reported."""
+    try:
+        ours = (work.name.startswith(WORK_PREFIX) and (work / WORK_MARKER).is_file() and not is_link(work)
+                and same_file(work.parent, base or tempfile.gettempdir(), False)
+                and not inside(work, root) and not inside(root, work))
+        if not ours:
+            print(f'orion-mutate: not deleting {work}: it is not a folder this run created', file=sys.stderr)
+            return False
+        with os.scandir(work) as entries:
+            children = [e.path for e in entries if e.name != WORK_MARKER]
+        for child in children:  # the marker goes last, so a partial delete can be retried and is still provably ours
+            safe_rmtree(child)
+        _remove_file(str(work / WORK_MARKER))
+        os.rmdir(work)
+        return True
+    except OSError as error:
+        print(f'orion-mutate: could not remove the temp copy {work} ({error}); delete it by hand', file=sys.stderr)
+        return False
+
+
+def copy_tree(root, files, dest):
+    """Copy the listed files (relative posix paths); never copy links, junctions or anything under them."""
+    checked = {}
+
+    def under_link(rel):
+        parent = ''
+        for part in rel.split('/')[:-1]:
+            parent = f'{parent}/{part}' if parent else part
+            if parent not in checked:
+                checked[parent] = is_link(root / parent)
+            if checked[parent]:
+                return True
+        return False
+
+    for rel in files:
+        if any(p in SKIP_DIRS for p in rel.split('/')[:-1]):
+            continue
+        src = root / rel
+        if is_link(src) or under_link(rel) or not src.is_file():
+            continue
+        target = dest / rel
+        if not contained(target.parent, dest):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
+
+
+def tracked_files(root):
+    listed = git(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')
+    return sorted({raw.decode('utf-8') for raw in listed if raw})
+
+
+def test_files_for(root, files, stem):
+    """Test files that mention the module, directly or through a module that mentions it (one level)."""
+    sources = {}
+    for rel in files:
+        if rel.endswith('.py'):
+            try:
+                sources[rel] = (root / rel).read_bytes()
+            except OSError:
+                continue
+
+    def mentions(names):
+        word = re.compile(rb'\b(?:' + b'|'.join(re.escape(n.encode()) for n in names) + rb')\b')
+        return {rel for rel, text in sources.items() if word.search(text)}
+
+    tests = {rel for rel in sources if is_test_path(rel) and rel.split('/')[-1] != 'conftest.py'}
+    importers = {Path(rel).stem for rel in mentions([stem]) - tests if Path(rel).stem not in (stem, '__init__')}
+    return sorted(mentions([stem, *importers]) & tests) if importers else sorted(mentions([stem]) & tests)
+
+
+def fallback_tests(root):
+    return ['tests'] if (root / 'tests').is_dir() else ['test'] if (root / 'test').is_dir() else ['.']
+
+
+def run_command(command, cwd, env, timeout, capture):
+    """Run a command; kill its whole process tree on timeout. Return (returncode or None on timeout, output)."""
+    kwargs = {'cwd': cwd, 'env': env, 'stdin': subprocess.DEVNULL, 'shell': isinstance(command, str),
+              'stdout': subprocess.PIPE if capture else subprocess.DEVNULL,
+              'stderr': subprocess.STDOUT if capture else subprocess.DEVNULL}
+    if os.name != 'nt':
+        kwargs['start_new_session'] = True
+    proc = subprocess.Popen(command, **kwargs)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, (out or b'').decode('utf-8', 'replace')
+    except subprocess.TimeoutExpired:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True)
+        else:
+            import signal
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        proc.communicate()
+        return None, ''
+
+
+def build_command(test_command, targets):
+    if test_command:
+        return test_command
+    return [sys.executable, '-m', 'pytest', '-x', '-q', '-p', 'no:cacheprovider', *targets]
+
+
+# ---------------------------------------------------------------------------------------------- main
+
+def read_settings(root):
+    try:
+        data = json.loads((root / SETTINGS).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog='orion-mutate', description='Mutation testing of the Python lines changed '
+                                     'since a git ref.')
+    parser.add_argument('--base', required=True, help='git ref to diff against (e.g. refs/rounds/stage-r1)')
+    parser.add_argument('--per-line', type=int, default=None, help='max mutants per line (default 2, or '
+                        '`mutants_per_line` in .claude/orion.json)')
+    parser.add_argument('--timeout-factor', type=float, default=DEFAULT_TIMEOUT_FACTOR,
+                        help='mutant timeout = baseline seconds x factor (default 10)')
+    parser.add_argument('--min-timeout', type=float, default=DEFAULT_MIN_TIMEOUT_S,
+                        help='lower bound of the mutant timeout in seconds (default 10)')
+    parser.add_argument('--test-command', default=None, help='command run in the copy; exit 0 = tests pass')
+    parser.add_argument('--json', dest='json_out', default=None, help='also write the result as JSON')
+    parser.add_argument('--workdir', default=None, help='existing folder that holds the disposable copy (default: the '
+                        'system temp folder, or `mutate_workdir` in .claude/orion.json); must be outside the project')
+    parser.add_argument('--paths', nargs='+', default=None, help='only files matching these globs')
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    try:
+        return run(args)
+    except UsageError as error:
+        print(f'orion-mutate: {error}', file=sys.stderr)
+        return 2
+
+
+def run(args):
+    started = time.monotonic()
+    root = project_root(Path.cwd())
+    per_line = args.per_line if args.per_line is not None else read_settings(root).get('mutants_per_line',
+                                                                                         DEFAULT_PER_LINE)
+    if not isinstance(per_line, int) or isinstance(per_line, bool) or not 1 <= per_line <= 50:
+        raise UsageError('mutants per line must be an integer from 1 to 50')
+    if args.json_out and os.path.lexists(args.json_out):
+        raise UsageError('--json: the file already exists; it is never overwritten')
+    if args.timeout_factor <= 0 or args.min_timeout <= 0:
+        raise UsageError('--timeout-factor and --min-timeout must be positive')
+    changed = changed_lines(root, args.base)
+    unsupported = sorted({Path(rel).suffix for rel in changed if Path(rel).suffix in OTHER_CODE_SUFFIXES})
+    if unsupported:
+        print(f'orion-mutate: language not supported for {", ".join(unsupported)} files; only Python is mutated. '
+              'Use the project\'s own mutation tool for those.')
+    files = tracked_files(root)
+    mutants, notes = [], []
+    for rel, lines in sorted(changed.items()):
+        if not rel.endswith('.py') or is_test_path(rel):
+            continue
+        if args.paths and not any(fnmatch.fnmatch(rel, glob) for glob in args.paths):
+            continue
+        path = root / rel
+        if is_link(path) or not path.is_file():
+            continue
+        found, note = mutants_for(rel, path.read_bytes(), lines, per_line)
+        mutants.extend(found)
+        if note:
+            notes.append(note)
+    for note in notes:
+        print(f'orion-mutate: {note}')
+    if not mutants:
+        print('orion-mutate: no Python line changed since the base offers a mutation.')
+        return finish(args, [], started, [])
+    base = args.workdir or read_settings(root).get('mutate_workdir')
+    if base is not None and not isinstance(base, str):
+        raise UsageError('mutate_workdir in .claude/orion.json must be a string')
+    work, validated_base = create_work(root, base)
+    try:
+        return execute(args, root, files, mutants, work, started)
+    finally:
+        remove_work(work, root, validated_base)
+
+
+def execute(args, root, files, mutants, work, started):
+    copy_tree(root, files, work)
+    rels = sorted({m.rel for m in mutants})
+    roots = []
+    for rel in rels:
+        roots.extend(r for r in module_layout(work, rel)[0] if r not in roots)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    env['PYTHONPATH'] = os.pathsep.join(import_path(work, root, os.environ.get('PYTHONPATH', ''), roots))
+    # Layer 1, before ANY test runs: every module to mutate must resolve inside the copy in the test environment.
+    problems = resolution_problems(work, rels, env)
+    if problems:
+        print('orion-mutate: the tests would import the project, not the copy; nothing was run.\n  '
+              + '\n  '.join(problems) + '\n  How to fix: uninstall the editable install of the project (or install '
+              'the copy\'s sources first on the path), or pass --test-command that sets the import path.',
+              file=sys.stderr)
+        return 2
+    watched = project_state(root)  # layer 3: a tripwire that makes any residual leak loud
+    plans = {}  # relative file -> (command, timeout)
+    baselines = {}  # command key -> (command, timeout)
+    for rel in rels:
+        if args.test_command:
+            targets = []
+        else:
+            targets = test_files_for(root, files, Path(rel).stem if Path(rel).stem != '__init__'
+                                     else Path(rel).parent.name) or fallback_tests(root)
+        command = build_command(args.test_command, targets)
+        key = command if isinstance(command, str) else tuple(command)
+        if not canary_is_red(work, rel, command, env):  # layer 2: the copy's module really is the one imported
+            tripped(root, watched, f'the canary run of {rel}')  # name any file the tests wrote into the project
+            print(f'orion-mutate: the tests import the project, not the copy: breaking {rel} on purpose in the copy '
+                  'did not make the tests load the broken copy (or they never import it). Mutants would be '
+                  'meaningless; stopped. Check editable installs (.pth) and PYTHONPATH, or pass --test-command.',
+                  file=sys.stderr)
+            return 2
+        if tripped(root, watched, f'the canary run of {rel}'):
+            return 2
+        if key not in baselines:
+            t0 = time.monotonic()
+            code, output = run_command(command, work, env, BASELINE_TIMEOUT_S, capture=True)
+            if tripped(root, watched, f'the baseline run of {rel}'):
+                return 2
+            if code != 0:
+                tail = '\n'.join(output.strip().splitlines()[-15:]) if code is not None else 'baseline timed out'
+                print(f'orion-mutate: the baseline is not green (tests of {rel}); fix it first. '
+                      f'Last output:\n{tail}', file=sys.stderr)
+                return 1
+            baselines[key] = (command, max(args.min_timeout, (time.monotonic() - t0) * args.timeout_factor))
+        plans[rel] = baselines[key]
+    originals = {rel: (work / rel).read_bytes() for rel in plans}
+    for mutant in mutants:
+        command, timeout = plans[mutant.rel]
+        target = work / mutant.rel
+        target.write_bytes(apply(originals[mutant.rel], mutant))
+        try:
+            code, _ = run_command(command, work, env, timeout, capture=False)
+        finally:
+            target.write_bytes(originals[mutant.rel])
+        mutant.status = 'timeout' if code is None else 'killed' if code != 0 else 'survived'
+    if tripped(root, watched, 'the mutant runs'):
+        return 2
+    return finish(args, mutants, started, [])
+
+
+CANARY_EXIT = 99
+CANARY_MARKER = '.orion-canary-hit'
+IMPORT_SCAN_DEPTH = 6
+PROBE = """
+import importlib.machinery, importlib.util, json, sys
+out = {}
+for name in json.loads(sys.argv[1]):
+    parts = name.split('.')
+    try:
+        spec = importlib.util.find_spec(parts[0])
+        for i in range(1, len(parts)):
+            if spec is None or not spec.submodule_search_locations:
+                spec = None
+                break
+            spec = importlib.machinery.PathFinder.find_spec('.'.join(parts[:i + 1]),
+                                                            list(spec.submodule_search_locations))
+    except Exception as error:
+        out[name] = 'error: %r' % (error,)
+        continue
+    if spec is None:
+        out[name] = None
+    elif spec.origin and spec.has_location:
+        out[name] = [spec.origin]
+    else:
+        out[name] = list(spec.submodule_search_locations or [])
+print(json.dumps(out))
+"""
+
+
+def module_layout(work, rel):
+    """Where the module is imported from: ([import roots], [dotted names it can be imported as]).
+    The package root is found by walking up while `__init__.py` exists; every `src` ancestor adds a name too."""
+    path = work / rel
+    top = path.parent
+    while top != work and (top / '__init__.py').is_file():
+        top = top.parent
+    roots, names = [str(top)], []
+    anchors = [top] + [a for a in path.parents if a.name == 'src' and work in a.parents]
+    for anchor in anchors:
+        parts = list(path.relative_to(anchor).with_suffix('').parts)
+        if parts and parts[-1] == '__init__':
+            parts.pop()
+        name = '.'.join(parts)
+        if name and name not in names:
+            names.append(name)
+        if anchor != top and str(anchor) not in roots:
+            roots.append(str(anchor))
+    return roots, names
+
+
+def import_path(work, root, inherited, roots=()):
+    """PYTHONPATH of the test runs: the package root of every module to mutate, every `src` folder of the copy and
+    the copy itself first, then the inherited entries, minus those that point into the project (they would make
+    the tests import the real project)."""
+    sources = []
+    for folder, dirs, _ in os.walk(work):
+        depth = os.path.relpath(folder, work).count(os.sep)
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not is_link(os.path.join(folder, d))
+                   and depth < IMPORT_SCAN_DEPTH]
+        if os.path.basename(folder) == 'src':
+            sources.append(folder)
+    kept = [entry for entry in inherited.split(os.pathsep) if entry and not inside(entry, root)]
+    ordered = []
+    for entry in [*roots, *sources, str(work), *kept]:
+        if entry not in ordered:
+            ordered.append(entry)
+    return ordered
+
+
+def resolution_problems(work, rels, env):
+    """Ask the interpreter the tests will use, in their environment and from the copy, where each module to mutate
+    (and its top-level package) would be imported from. Nothing of the project is imported or run: the probe only
+    looks the names up. Return one line per origin that is not provably inside the copy."""
+    names = []
+    for rel in rels:
+        for name in module_layout(work, rel)[1]:
+            for candidate in (name, name.split('.')[0]):
+                if candidate not in names:
+                    names.append(candidate)
+    done = subprocess.run([sys.executable, '-c', PROBE, json.dumps(names)], cwd=work, env=env, capture_output=True,
+                          text=True, timeout=120)
+    try:
+        found = json.loads(done.stdout)
+    except ValueError:
+        return [f'could not check where modules resolve (probe failed: {done.stderr.strip()[-200:]})']
+    problems = []
+    for name, origins in found.items():
+        if isinstance(origins, str):
+            problems.append(f'{name}: {origins}')
+        elif origins is not None:  # None: not importable by that name, so the project cannot be imported as it either
+            outside = [o for o in origins if not inside(o, work, on_error=False)]
+            if outside or not origins:
+                problems.append(f'{name} resolves to {", ".join(outside) or "no location"}, outside the copy')
+    return problems
+
+
+def project_state(root):
+    """{relative path: (size, mtime_ns)} of every file of the project (links are not followed)."""
+    state = {}
+
+    def walk(folder, prefix):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.name in SKIP_DIRS or entry.is_symlink() or is_link(entry.path):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    walk(entry.path, f'{prefix}{entry.name}/')
+                else:
+                    info = entry.stat(follow_symlinks=False)
+                    state[f'{prefix}{entry.name}'] = (info.st_size, info.st_mtime_ns)
+
+    walk(str(root), '')
+    return state
+
+
+def tripped(root, watched, when):
+    """Compare the project with the state before the first test run; if anything differs, say so and stop."""
+    now = project_state(root)
+    changed = sorted(name for name in watched.keys() | now.keys() if watched.get(name) != now.get(name))
+    if not changed:
+        return False
+    shown = ', '.join(changed[:10]) + (f' and {len(changed) - 10} more' if len(changed) > 10 else '')
+    print(f'orion-mutate: the project changed during {when}: {shown}. The tests are writing into the project '
+          'instead of the copy; stopped.', file=sys.stderr)
+    return True
+
+
+def canary_is_red(work, rel, command, env):
+    """Break the module on purpose: when imported from the copy it records a marker file and exits with
+    CANARY_EXIT at once (os._exit: nothing can swallow it). The tests must hit it. The marker proves the copy's
+    module, not the project's, was loaded; a test run that fails for another reason leaves no marker."""
+    target = work / rel
+    marker = work / CANARY_MARKER
+    original = target.read_bytes()
+    line = (f'\nimport os as _orion_os\nopen({str(marker)!r}, "w").close()\n_orion_os._exit({CANARY_EXIT})\n')
+    try:
+        target.write_bytes(original + line.encode())
+        code, _ = run_command(command, work, env, BASELINE_TIMEOUT_S, capture=False)
+        return marker.exists() and code is not None and code != 0
+    finally:
+        target.write_bytes(original)
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+
+
+def finish(args, mutants, started, notes):
+    killed = sum(m.status in ('killed', 'timeout') for m in mutants)
+    survived = [m for m in mutants if m.status == 'survived']
+    timeouts = sum(m.status == 'timeout' for m in mutants)
+    seconds = time.monotonic() - started
+    print(f'mutants={len(mutants)} killed={killed} survived={len(survived)} timeout={timeouts} seconds={seconds:.1f}')
+    for mutant in survived:
+        print(mutant.label())
+    if args.json_out:
+        data = {'mutants': len(mutants), 'killed': killed, 'survived': len(survived), 'timeout': timeouts,
+                'seconds': round(seconds, 1),
+                'details': [{'file': m.rel, 'line': m.line, 'column': m.column, 'operator': m.operator, 'before': snippet(m.before),
+                             'after': snippet(m.after), 'status': m.status} for m in mutants]}
+        Path(args.json_out).write_text(json.dumps(data, indent=2), encoding='utf-8')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
