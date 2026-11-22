@@ -1,26 +1,35 @@
 """orion-mutate: mutation testing of only the Python lines changed since a git ref (standard library only).
 
-  orion-mutate --base <git ref> [--per-line N] [--timeout-factor F] [--min-timeout S] [--test-command "..."]
-               [--json out.json] [--paths GLOB ...]
+  orion-mutate --base <git ref> [--per-line N] [--max-mutants M] [--jobs N] [--timeout-factor F]
+               [--min-timeout S] [--test-command "..."] [--json out.json] [--paths GLOB ...]
 
 Method (Google, "Practical Mutation Testing at Scale", IEEE TSE 2021): mutate only the lines added or changed
 between --base and the working tree, skip arid lines (logging, print, docstrings, imports, f-strings), and cap the
 mutants per line (default 2, or `mutants_per_line` in .claude/orion.json), choosing operators in priority order:
 comparison, boolean, arithmetic sign, constant boundary, return value, negated if, removed call statement.
+A review is capped at --max-mutants (default 30, or `mutate_max` in .claude/orion.json): the candidates are taken by
+operator priority (every operator present keeps at least one place, two if room allows), spread over the files and lines (round-robin), and the number skipped by the cap is printed.
+Mutants run in parallel, --jobs N at a time (default: CPUs - 1, or `mutate_jobs`); every job has its own
+disposable copy of the whole project on disk (the extra copies are made from the first one), so two mutants never
+share a file. Use --jobs 1 when the tests share state outside the copy (a fixed port, a file, a database). The
+mutant timeout comes from one unloaded baseline run, so after the parallel phase each mutant that timed out is run
+again alone and only that run counts (the number re-checked is printed).
 
 Safety: the project is never written. The working tree (tracked and untracked, not ignored files; links and
 junctions are skipped) is copied once to a disposable folder in the system temp folder; each mutant is written into
-that copy, tested, and restored. The copy is removed at the end without following links or junctions.
+that copy, tested, and restored. Every copy is removed at the end without following links or junctions, also after
+an error or Ctrl-C; a timeout or an abort kills the whole process tree of the test run (a process group on POSIX, a
+Job Object on Windows, which also reaches a grandchild whose parent already exited).
 The baseline (no mutation) must be green first; if not, the run stops with exit code 1.
 Guards against the tests importing or writing the project instead of the copy: (1) before any test runs, each
 module to mutate must resolve inside the copy in the tests' own environment; (2) a canary breaks the module in the
-copy and the tests must load it; (3) a tripwire compares the project's files before and after each test run.
+copy and the tests must load it (once, in the first copy; the other copies repeat only the resolution probe); (3) a tripwire compares the project's files before and after each test run.
 Accepted residuals, caught but not prevented (exit 2, the files are named, after ONE test run, which equals one
 normal run of the project's own suite): a namespace package that nothing can resolve by name, an import hook
 registered by the project's conftest.py, and a pytest plugin loaded through `-p` or `addopts`.
 
 Output: `mutants=N killed=K survived=S timeout=T seconds=X` (killed includes timeouts: a mutant that hangs the tests
-is detected), then one line per survivor: `file:line operator before -> after`.
+is detected, after a re-run alone), then one line per survivor: `file:line operator before -> after`.
 Exit codes: 0 finished (survivors do not change it) or nothing to mutate, 1 red baseline, 2 invalid use or no git.
 """
 import argparse
@@ -29,16 +38,22 @@ import bisect
 import fnmatch
 import json
 import os
+import queue
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
 
 DEFAULT_PER_LINE = 2
+DEFAULT_MAX_MUTANTS = 30
+MAX_JOBS = 64
+POLL_S = 0.2
 DEFAULT_TIMEOUT_FACTOR = 10.0
 DEFAULT_MIN_TIMEOUT_S = 10.0
 BASELINE_TIMEOUT_S = 1800
@@ -47,6 +62,7 @@ SNIPPET_MAX = 60
 # Operators in priority order.
 OPERATORS = ('comparison', 'boolean', 'arithmetic', 'constant', 'return', 'negate-if', 'remove-call')
 PRIORITY = {name: i for i, name in enumerate(OPERATORS)}
+OPERATOR_FLOOR = 2  # places every operator present gets in the cap before priority fills the rest
 # Source extensions of other languages: reported as unsupported (documentation, data and config are ignored).
 OTHER_CODE_SUFFIXES = {'.js', '.jsx', '.ts', '.tsx', '.cs', '.java', '.go', '.rs', '.rb', '.php', '.c', '.cc', '.cpp',
                        '.h', '.hpp', '.kt', '.swift', '.scala', '.sh', '.ps1'}
@@ -130,6 +146,9 @@ class Mutant:
         self.rel, self.line, self.operator, self.column = rel, line, operator, column
         self.start, self.end, self.before, self.after = start, end, before, after
         self.status = None  # killed | survived | timeout
+
+    def sort_key(self):
+        return self.rel, self.line, self.column, PRIORITY[self.operator]
 
     def label(self):
         return (f'{self.rel}:{self.line} {self.operator} {snippet(self.before)} -> {snippet(self.after)} '
@@ -302,6 +321,40 @@ def mutants_for(rel, source, changed, per_line):
             continue
         chosen.append(mutant)
     return [m for line in sorted(by_line) for m in by_line[line]], None
+
+
+def spread_order(count):
+    """Indexes 0..count-1 so that any prefix is spread evenly over the range (bit-reversal order)."""
+    width = max(count - 1, 1).bit_length()
+    return sorted(range(count), key=lambda i: int(format(i, f'0{width}b')[::-1], 2))
+
+
+def cap_mutants(mutants, limit):
+    """Choose at most `limit` mutants. Every operator present gets OPERATOR_FLOOR places first (one each, then a
+    second each, in priority order), so a low-priority operator is not starved; the rest goes by operator priority.
+    Inside an operator the order is a round-robin over the files, and inside a file over its lines (spread evenly,
+    one mutant per line before a second one), so a big function cannot use the whole budget. Return (chosen, number
+    skipped), chosen in file, line, column order."""
+    if len(mutants) <= limit:
+        return sorted(mutants, key=Mutant.sort_key), 0
+    per_operator = []
+    for priority in range(len(OPERATORS)):
+        files = {}
+        for mutant in sorted((m for m in mutants if PRIORITY[m.operator] == priority), key=Mutant.sort_key):
+            files.setdefault(mutant.rel, {}).setdefault(mutant.line, []).append(mutant)
+        queues = []
+        for lines in files.values():
+            by_line = [lines[n] for n in sorted(lines)]
+            by_line = [by_line[i] for i in spread_order(len(by_line))]
+            queues.append([line[layer] for layer in range(max(map(len, by_line))) for line in by_line
+                           if layer < len(line)])
+        ordered = []
+        for turn in range(max(map(len, queues), default=0)):
+            ordered.extend(q[turn] for q in queues if turn < len(q))
+        per_operator.append(ordered)
+    ordered = [m for layer in range(OPERATOR_FLOOR) for found in per_operator for m in found[layer:layer + 1]]
+    ordered += [m for found in per_operator for m in found[OPERATOR_FLOOR:]]
+    return sorted(ordered[:limit], key=Mutant.sort_key), len(mutants) - limit
 
 
 # ---------------------------------------------------------------------------------------------- tests and copy
@@ -493,28 +546,106 @@ def fallback_tests(root):
     return ['tests'] if (root / 'tests').is_dir() else ['test'] if (root / 'test').is_dir() else ['.']
 
 
-def run_command(command, cwd, env, timeout, capture):
-    """Run a command; kill its whole process tree on timeout. Return (returncode or None on timeout, output)."""
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+
+    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    PROCESS_SET_QUOTA_AND_TERMINATE = 0x0100 | 0x0001
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                    ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                    ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                    ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
+                    ('SchedulingClass', wintypes.DWORD)]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [('BasicLimitInformation', _BasicLimits), ('IoInfo', ctypes.c_uint64 * 6),
+                    ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
+                    ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    _kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
+def open_job(proc):
+    """Windows: put the process in a Job Object that kills every member when it is terminated or closed. A
+    grandchild whose parent already exited is still a member, which `taskkill /T` (it walks parent links) misses.
+    Return the job handle, or None (POSIX, or the process could not be assigned: the caller falls back)."""
+    if os.name != 'nt':
+        return None
+    job = _kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    limits = _ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    process = _kernel32.OpenProcess(PROCESS_SET_QUOTA_AND_TERMINATE, False, proc.pid)
+    assigned = False
+    if process:
+        assigned = bool(_kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                                                          ctypes.byref(limits), ctypes.sizeof(limits))
+                        and _kernel32.AssignProcessToJobObject(job, process))
+        _kernel32.CloseHandle(process)
+    if not assigned:
+        _kernel32.CloseHandle(job)
+        return None
+    return job
+
+
+def close_job(job):
+    """Closing the handle kills whatever is still in the job (KILL_ON_JOB_CLOSE): a test run leaves nothing behind."""
+    if job:
+        _kernel32.CloseHandle(job)
+
+
+def kill_tree(proc, job=None):
+    if job:
+        _kernel32.TerminateJobObject(job, 1)
+    elif os.name == 'nt':
+        subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True)
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+    proc.communicate()
+
+
+def run_command(command, cwd, env, timeout, capture, stop=None):
+    """Run a command; kill its whole process tree on timeout, or as soon as `stop` (a threading.Event) is set.
+    Return (returncode or None on timeout or stop, output)."""
     kwargs = {'cwd': cwd, 'env': env, 'stdin': subprocess.DEVNULL, 'shell': isinstance(command, str),
               'stdout': subprocess.PIPE if capture else subprocess.DEVNULL,
               'stderr': subprocess.STDOUT if capture else subprocess.DEVNULL}
     if os.name != 'nt':
         kwargs['start_new_session'] = True
     proc = subprocess.Popen(command, **kwargs)
+    job = open_job(proc)
+    deadline = time.monotonic() + timeout
     try:
-        out, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, (out or b'').decode('utf-8', 'replace')
-    except subprocess.TimeoutExpired:
-        if os.name == 'nt':
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True)
-        else:
-            import signal
+        while True:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-        proc.communicate()
-        return None, ''
+                out, _ = proc.communicate(timeout=max(0.0, min(POLL_S, deadline - time.monotonic())))
+                return proc.returncode, (out or b'').decode('utf-8', 'replace')
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
+                    kill_tree(proc, job)
+                    return None, ''
+    except BaseException:  # Ctrl-C or any error in this thread: never leave the test run behind
+        kill_tree(proc, job)
+        raise
+    finally:
+        close_job(job)
 
 
 def build_command(test_command, targets):
@@ -539,6 +670,12 @@ def parse_args(argv):
     parser.add_argument('--base', required=True, help='git ref to diff against (e.g. refs/rounds/stage-r1)')
     parser.add_argument('--per-line', type=int, default=None, help='max mutants per line (default 2, or '
                         '`mutants_per_line` in .claude/orion.json)')
+    parser.add_argument('--max-mutants', type=int, default=None, help='total cap of mutants in this review (default 30, '
+                        'or `mutate_max` in .claude/orion.json); the rest is reported as skipped')
+    parser.add_argument('--jobs', type=int, default=None, help='mutants tested at the same time; each job is one full copy of '
+                        'the project on disk (default: CPUs - 1, at least 1, or `mutate_jobs` in .claude/orion.json). '
+                        'Use --jobs 1 when the tests share outside state (a fixed port, a file, a database) or have their own '
+                        'time limits (pytest-timeout, timing asserts): only timeouts are re-run alone, other failures under load count as killed')
     parser.add_argument('--timeout-factor', type=float, default=DEFAULT_TIMEOUT_FACTOR,
                         help='mutant timeout = baseline seconds x factor (default 10)')
     parser.add_argument('--min-timeout', type=float, default=DEFAULT_MIN_TIMEOUT_S,
@@ -563,10 +700,17 @@ def main(argv=None):
 def run(args):
     started = time.monotonic()
     root = project_root(Path.cwd())
-    per_line = args.per_line if args.per_line is not None else read_settings(root).get('mutants_per_line',
-                                                                                         DEFAULT_PER_LINE)
+    settings = read_settings(root)
+    per_line = args.per_line if args.per_line is not None else settings.get('mutants_per_line', DEFAULT_PER_LINE)
     if not isinstance(per_line, int) or isinstance(per_line, bool) or not 1 <= per_line <= 50:
         raise UsageError('mutants per line must be an integer from 1 to 50')
+    max_mutants = args.max_mutants if args.max_mutants is not None else settings.get('mutate_max', DEFAULT_MAX_MUTANTS)
+    if not isinstance(max_mutants, int) or isinstance(max_mutants, bool) or max_mutants < 1:
+        raise UsageError('--max-mutants (or mutate_max) must be an integer of at least 1')
+    default_jobs = max(1, (os.cpu_count() or 1) - 1)
+    jobs = args.jobs if args.jobs is not None else settings.get('mutate_jobs', default_jobs)
+    if not isinstance(jobs, int) or isinstance(jobs, bool) or not 1 <= jobs <= MAX_JOBS:
+        raise UsageError(f'--jobs (or mutate_jobs) must be an integer from 1 to {MAX_JOBS}')
     if args.json_out and os.path.lexists(args.json_out):
         raise UsageError('--json: the file already exists; it is never overwritten')
     if args.timeout_factor <= 0 or args.min_timeout <= 0:
@@ -595,31 +739,57 @@ def run(args):
     if not mutants:
         print('orion-mutate: no Python line changed since the base offers a mutation.')
         return finish(args, [], started, [])
-    base = args.workdir or read_settings(root).get('mutate_workdir')
+    mutants, skipped = cap_mutants(mutants, max_mutants)
+    if skipped:
+        print(f'orion-mutate: capped at {max_mutants} mutants, {skipped} candidates skipped by the cap; '
+              f'--max-mutants {max_mutants + skipped} runs them all.')
+    args.skipped = skipped
+    base = args.workdir or settings.get('mutate_workdir')
     if base is not None and not isinstance(base, str):
         raise UsageError('mutate_workdir in .claude/orion.json must be a string')
-    work, validated_base = create_work(root, base)
+    copies, held = [], {}
+
+    def new_copy():
+        """Create and register one disposable copy; every registered copy is removed, whatever happens."""
+        work, held['base'] = create_work(root, base)
+        copies.append(work)
+        return work
+
     try:
-        return execute(args, root, files, mutants, work, started)
+        return execute(args, root, files, mutants, new_copy, min(jobs, len(mutants)), started)
     finally:
-        remove_work(work, root, validated_base)
+        for work in copies:
+            remove_work(work, root, held['base'])
 
 
-def execute(args, root, files, mutants, work, started):
-    copy_tree(root, files, work)
-    rels = sorted({m.rel for m in mutants})
+def test_environment(work, root, rels):
+    """The environment of the test runs in one copy: its sources first on the import path."""
     roots = []
     for rel in rels:
         roots.extend(r for r in module_layout(work, rel)[0] if r not in roots)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     env['PYTHONPATH'] = os.pathsep.join(import_path(work, root, os.environ.get('PYTHONPATH', ''), roots))
-    # Layer 1, before ANY test runs: every module to mutate must resolve inside the copy in the test environment.
+    return env
+
+
+def resolution_failure(work, rels, env):
+    """Layer 1, before ANY test runs: every module to mutate must resolve inside the copy in the test environment.
+    Return True (after saying why) when it does not."""
     problems = resolution_problems(work, rels, env)
     if problems:
         print('orion-mutate: the tests would import the project, not the copy; nothing was run.\n  '
               + '\n  '.join(problems) + '\n  How to fix: uninstall the editable install of the project (or install '
               'the copy\'s sources first on the path), or pass --test-command that sets the import path.',
               file=sys.stderr)
+    return bool(problems)
+
+
+def execute(args, root, files, mutants, new_copy, jobs, started):
+    work = new_copy()
+    copy_tree(root, files, work)
+    rels = sorted({m.rel for m in mutants})
+    env = test_environment(work, root, rels)
+    if resolution_failure(work, rels, env):
         return 2
     watched = project_state(root)  # layer 3: a tripwire that makes any residual leak loud
     plans = {}  # relative file -> (command, timeout)
@@ -654,18 +824,77 @@ def execute(args, root, files, mutants, work, started):
             baselines[key] = (command, max(args.min_timeout, (time.monotonic() - t0) * args.timeout_factor))
         plans[rel] = baselines[key]
     originals = {rel: (work / rel).read_bytes() for rel in plans}
-    for mutant in mutants:
-        command, timeout = plans[mutant.rel]
-        target = work / mutant.rel
-        target.write_bytes(apply(originals[mutant.rel], mutant))
-        try:
-            code, _ = run_command(command, work, env, timeout, capture=False)
-        finally:
-            target.write_bytes(originals[mutant.rel])
-        mutant.status = 'timeout' if code is None else 'killed' if code != 0 else 'survived'
+    slots = [(work, env)]
+    for _ in range(jobs - 1):  # one more copy per extra job, created and checked like the first one
+        extra = new_copy()
+        copy_tree(work, files, extra)  # from the first copy, never from the live project: an edit after the baseline
+        # cannot reach a job (the tripwire still reports it)
+        extra_env = test_environment(extra, root, rels)
+        if resolution_failure(extra, rels, extra_env):
+            return 2
+        slots.append((extra, extra_env))
+    args.rechecked = run_mutants(mutants, slots, plans, originals)
+    if args.rechecked:
+        print(f'orion-mutate: {args.rechecked} mutants timed out under load; each was re-checked alone and counted '
+              'by that run.')
     if tripped(root, watched, 'the mutant runs'):
         return 2
     return finish(args, mutants, started, [])
+
+
+def mutant_worker(pending, work, env, plans, originals, stop):
+    """Test mutants from the shared queue in this worker's own copy until the queue is empty or `stop` is set;
+    each mutant is written, tested and restored. Any error stops the other workers and is re-raised."""
+    try:
+        while not stop.is_set():
+            try:
+                mutant = pending.get_nowait()
+            except queue.Empty:
+                return
+            command, timeout = plans[mutant.rel]
+            target = work / mutant.rel
+            target.write_bytes(apply(originals[mutant.rel], mutant))
+            try:
+                code, _ = run_command(command, work, env, timeout, capture=False, stop=stop)
+            finally:
+                target.write_bytes(originals[mutant.rel])
+            if not stop.is_set():
+                mutant.status = 'timeout' if code is None else 'killed' if code != 0 else 'survived'
+    except BaseException:
+        stop.set()
+        raise
+
+
+def run_mutants(mutants, slots, plans, originals):
+    """Run every mutant, one worker per (copy, environment) slot; with one slot the worker runs in the calling
+    thread, with several each runs in its own thread. An error or Ctrl-C stops all workers (their test runs are
+    killed) before it is re-raised. The timeout was measured on one unloaded baseline run, so under parallel load a
+    survivor can time out: after the parallel phase every timed-out mutant is run again alone, one at a time, in the
+    first copy, and only that run counts. Return how many mutants were re-checked."""
+    pending, stop = queue.Queue(), threading.Event()
+    for mutant in mutants:
+        pending.put(mutant)
+    if len(slots) == 1:
+        work, env = slots[0]
+        mutant_worker(pending, work, env, plans, originals, stop)
+        return 0
+    pool = ThreadPoolExecutor(max_workers=len(slots))
+    try:
+        waiting = {pool.submit(mutant_worker, pending, work, env, plans, originals, stop) for work, env in slots}
+        while waiting:
+            done, waiting = wait(waiting, timeout=POLL_S, return_when=FIRST_EXCEPTION)
+            for future in done:
+                future.result()
+    finally:
+        stop.set()
+        pool.shutdown(wait=True)
+    timed_out = [m for m in mutants if m.status == 'timeout']
+    again = queue.Queue()
+    for mutant in timed_out:
+        again.put(mutant)
+    work, env = slots[0]
+    mutant_worker(again, work, env, plans, originals, threading.Event())
+    return len(timed_out)
 
 
 CANARY_EXIT = 99
@@ -816,6 +1045,7 @@ def canary_is_red(work, rel, command, env):
 
 
 def finish(args, mutants, started, notes):
+    mutants = sorted(mutants, key=Mutant.sort_key)
     killed = sum(m.status in ('killed', 'timeout') for m in mutants)
     survived = [m for m in mutants if m.status == 'survived']
     timeouts = sum(m.status == 'timeout' for m in mutants)
@@ -825,7 +1055,8 @@ def finish(args, mutants, started, notes):
         print(mutant.label())
     if args.json_out:
         data = {'mutants': len(mutants), 'killed': killed, 'survived': len(survived), 'timeout': timeouts,
-                'seconds': round(seconds, 1),
+                'seconds': round(seconds, 1), 'skipped_by_cap': getattr(args, 'skipped', 0),
+                'rechecked': getattr(args, 'rechecked', 0),
                 'details': [{'file': m.rel, 'line': m.line, 'column': m.column, 'operator': m.operator, 'before': snippet(m.before),
                              'after': snippet(m.after), 'status': m.status} for m in mutants]}
         Path(args.json_out).write_text(json.dumps(data, indent=2), encoding='utf-8')

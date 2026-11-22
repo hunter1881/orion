@@ -6,6 +6,7 @@ Guards, each against a tiny git repository built in tmp_path:
   * a weak test lets a mutant survive (reported as file:line operator before -> after); a strong one kills it;
   * a timeout counts as killed; a red baseline stops the run (exit 1); an unsupported language is said clearly;
   * the project stays byte-identical and no temp folder is left;
+  * parallel jobs (--jobs) and the total cap (--max-mutants), see the second threat table at the end;
   * threat table, one test per row: junction/symlink/hard link in the project and in the copy, temp folder inside
     the project, bad or option-like --base, --json over an existing file, read-only and locked files, an interrupted
     run, deleting a folder that is not ours.
@@ -16,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -936,3 +938,430 @@ def test_module_layout_ignores_an_init_file_at_the_copy_root(tmp_path):
     work.mkdir()
     (work / '__init__.py').write_text('')
     assert om.module_layout(work, '__init__.py')[1] == []
+
+
+# ------------------------------------------------------------------------------------------------ parallel jobs and cap
+# Threat table of the parallel run (each row has a test below):
+#   one copy per job, never shared ........ test_every_job_has_its_own_copy_and_jobs_never_exceed_the_mutants
+#   a crash or Ctrl-C in one job .......... test_a_crash_in_one_job_stops_the_others_and_removes_every_copy
+#   a timeout leaves a child running ...... test_timeout_kills_the_whole_process_tree
+#   the project written to by a job ....... test_project_is_byte_identical_and_no_copy_is_left_with_jobs
+#   completion order leaks into results ... test_parallel_results_equal_sequential_and_order_is_deterministic
+#   one function eats the whole budget .... test_cap_* (priority, files, lines)
+#   a bad number reaches the pool ......... test_jobs_and_cap_are_validated
+
+def many_functions(count):
+    return ''.join(f'def f{i}(x):\n    return x < {i + 2}\n\n\n' for i in range(count))
+
+
+def many_tests(count):
+    body = ''.join(f'    assert f{i}(0)\n' + (f'    assert not f{i}({i + 2})\n' if i % 2 else '') for i in range(count))
+    return (f'from calc import {", ".join(f"f{i}" for i in range(count))}\n\n\ndef test_all():\n{body}')
+
+
+def make_many_repo(tmp_path, count):
+    repo = make_repo(tmp_path, module='X = 1\n', test=many_tests(count))
+    (repo / 'calc.py').write_text(many_functions(count))
+    return repo
+
+
+def run_inproc(repo, monkeypatch, tmp_path, *args):
+    """Run main in this process with every create_work call recorded; return (exit code, the copies created)."""
+    temp = tmp_path / 'tmpdir'
+    temp.mkdir(exist_ok=True)
+    monkeypatch.setattr(om.tempfile, 'tempdir', str(temp))
+    monkeypatch.chdir(repo)
+    created = []
+    real = om.create_work
+
+    def recording(*a, **k):
+        result = real(*a, **k)
+        created.append(result[0])
+        return result
+
+    monkeypatch.setattr(om, 'create_work', recording)
+    return om.main(['--base', 'HEAD', *args]), created
+
+
+def test_parallel_results_equal_sequential_and_order_is_deterministic(tmp_path):
+    repo = make_many_repo(tmp_path, 10)
+    runs = {}
+    for label, jobs in (('one', '1'), ('four', '4'), ('four-again', '4')):
+        detail = tmp_path / f'{label}.json'
+        done = mutate(repo, tmp_path, '--jobs', jobs, '--max-mutants', '999', '--json', str(detail))
+        assert done.returncode == 0, done.stderr
+        runs[label] = (json.loads(detail.read_text())['details'],
+                       [l for l in done.stdout.splitlines() if not l.startswith('mutants=')])
+    assert len(runs['one'][0]) == 20
+    statuses = {m['status'] for m in runs['one'][0]}
+    assert statuses == {'killed', 'survived'}  # the fixture is a real mix, so equality means something
+    assert runs['one'] == runs['four'] == runs['four-again']
+    keys = [(m['file'], m['line'], m['column']) for m in runs['four'][0]]
+    assert keys == sorted(keys)
+
+
+def test_every_job_has_its_own_copy_and_jobs_never_exceed_the_mutants(tmp_path, monkeypatch):
+    repo = make_many_repo(tmp_path, 3)  # 6 mutants
+    code, created = run_inproc(repo, monkeypatch, tmp_path, '--jobs', '3')
+    assert code == 0 and len(created) == 3 and len(set(created)) == 3
+    assert leftovers(tmp_path / 'tmpdir') == []
+    code, created = run_inproc(repo, monkeypatch, tmp_path, '--jobs', '40')
+    assert len(created) == 6  # never more copies than mutants
+    code, created = run_inproc(repo, monkeypatch, tmp_path, '--jobs', '1')
+    assert len(created) == 1
+
+
+def test_default_jobs_is_cpu_count_minus_one_and_setting_overrides_it(tmp_path, monkeypatch):
+    repo = make_many_repo(tmp_path, 4)  # 8 mutants
+    monkeypatch.setattr(om.os, 'cpu_count', lambda: 3)
+    assert len(run_inproc(repo, monkeypatch, tmp_path)[1]) == 2
+    monkeypatch.setattr(om.os, 'cpu_count', lambda: 1)
+    assert len(run_inproc(repo, monkeypatch, tmp_path)[1]) == 1  # at least one job
+    monkeypatch.setattr(om.os, 'cpu_count', lambda: None)
+    assert len(run_inproc(repo, monkeypatch, tmp_path)[1]) == 1
+    (repo / '.claude').mkdir()
+    (repo / '.claude' / 'orion.json').write_text('{"mutate_jobs": 4}')
+    monkeypatch.setattr(om.os, 'cpu_count', lambda: 1)
+    assert len(run_inproc(repo, monkeypatch, tmp_path)[1]) == 4
+    assert len(run_inproc(repo, monkeypatch, tmp_path, '--jobs', '2')[1]) == 2  # the flag wins
+
+
+@pytest.mark.parametrize('crash', [RuntimeError('job exploded'), KeyboardInterrupt()])
+def test_a_crash_in_one_job_stops_the_others_and_removes_every_copy(tmp_path, monkeypatch, crash):
+    repo = make_many_repo(tmp_path, 6)
+    real_run, calls = om.run_command, []
+
+    def flaky(*args, **kwargs):
+        if kwargs.get('stop') is None:
+            return real_run(*args, **kwargs)  # the canary and the baseline run normally
+        calls.append(1)
+        if len(calls) == 3:
+            raise crash
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(om, 'run_command', flaky)
+    temp = tmp_path / 'tmpdir'
+    temp.mkdir()
+    monkeypatch.setattr(om.tempfile, 'tempdir', str(temp))
+    monkeypatch.chdir(repo)
+    before = tree_hash(repo)
+    with pytest.raises(type(crash)):
+        om.main(['--base', 'HEAD', '--jobs', '3', '--max-mutants', '999'])
+    assert leftovers(temp) == []
+    assert tree_hash(repo) == before
+    assert len(calls) < 12  # the other jobs stopped instead of finishing the queue
+
+
+def test_project_is_byte_identical_and_no_copy_is_left_with_jobs(tmp_path):
+    repo = make_many_repo(tmp_path, 6)
+    before = tree_hash(repo)
+    status = subprocess.run(['git', 'status', '--porcelain'], cwd=repo, capture_output=True, text=True).stdout
+    temp = tmp_path / 'tmpdir'
+    done = mutate(repo, tmp_path, '--jobs', '4', temp=temp)
+    assert done.returncode == 0, done.stderr
+    assert tree_hash(repo) == before
+    assert subprocess.run(['git', 'status', '--porcelain'], cwd=repo, capture_output=True,
+                          text=True).stdout == status
+    assert leftovers(temp) == []
+
+
+def test_timeout_kills_the_whole_process_tree(tmp_path):
+    """A hung test run spawns a child that keeps writing a heartbeat; after the timeout the heartbeat must stop."""
+    repo = make_repo(tmp_path, module='X = 1\n')
+    (repo / 'check_it.py').write_text(
+        'import subprocess, sys, time\nimport calc\n\nif calc.v() == 1:\n    sys.exit(0)\n'
+        'child = "import sys, time\\nwhile True:\\n    open(sys.argv[1], \'a\').write(\'x\')\\n    time.sleep(0.1)"\n'
+        'subprocess.Popen([sys.executable, "-c", child, sys.argv[1]])\ntime.sleep(600)\n')
+    run_git(repo, 'add', '-A')
+    run_git(repo, 'commit', '-q', '-m', 'checker')
+    (repo / 'calc.py').write_text('def v():\n    return 1\n')
+    heartbeat = tmp_path / 'heartbeat.txt'
+    command = f'"{sys.executable}" check_it.py "{heartbeat}"'
+    done = mutate(repo, tmp_path, '--test-command', command, '--jobs', '2', '--min-timeout', '2',
+                  '--timeout-factor', '1')
+    assert done.returncode == 0, done.stderr
+    assert summary(done.stdout)['timeout'] == '2'
+    first = heartbeat.stat().st_size
+    assert first > 0  # the child really started
+    time.sleep(1.0)
+    size = heartbeat.stat().st_size
+    time.sleep(0.8)
+    assert heartbeat.stat().st_size == size  # nothing is still writing: no orphan
+    assert leftovers(tmp_path / 'tmpdir') == []
+
+
+def fake(rel, line, operator, column=1):
+    return om.Mutant(rel, line, operator, 0, 0, b'', b'', column)
+
+
+def test_spread_order_covers_every_index_and_spreads_prefixes():
+    for count in (0, 1, 2, 3, 7, 8, 33):
+        assert sorted(om.spread_order(count)) == list(range(count))
+    assert om.spread_order(8)[:2] == [0, 4]
+    assert om.spread_order(8)[:4] == [0, 4, 2, 6]
+
+
+def test_cap_is_not_applied_below_the_limit_and_output_is_sorted():
+    mutants = [fake('b.py', 3, 'comparison'), fake('a.py', 9, 'boolean'), fake('a.py', 2, 'comparison', 7)]
+    chosen, skipped = om.cap_mutants(mutants, 3)
+    assert skipped == 0 and [(m.rel, m.line) for m in chosen] == [('a.py', 2), ('a.py', 9), ('b.py', 3)]
+
+
+def test_cap_takes_operator_priority_first():
+    mutants = [fake('a.py', i, 'remove-call') for i in range(1, 6)] + [fake('a.py', 10 + i, 'comparison') for i in range(2)]
+    chosen, skipped = om.cap_mutants(mutants, 3)
+    assert skipped == 4
+    assert sorted(m.operator for m in chosen) == ['comparison', 'comparison', 'remove-call']
+
+
+def test_cap_spreads_over_files_and_over_lines():
+    big = [fake('big.py', line, 'comparison') for line in range(1, 41)]
+    small = [fake('small.py', 1, 'comparison'), fake('small.py', 2, 'comparison')]
+    chosen, skipped = om.cap_mutants(big + small, 6)
+    files = [m.rel for m in chosen]
+    assert skipped == 36 and files.count('small.py') == 2 and files.count('big.py') == 4  # no file takes it all
+    lines = sorted(m.line for m in chosen if m.rel == 'big.py')
+    assert lines[0] == 1 and lines[-1] >= 21 and len(set(lines)) == 4  # spread, not the first four lines
+    twice = [fake('a.py', 1, 'comparison', 1), fake('a.py', 1, 'comparison', 9), fake('a.py', 7, 'comparison'),
+             fake('a.py', 9, 'comparison')]
+    chosen, _ = om.cap_mutants(twice, 3)
+    assert {m.line for m in chosen} == {1, 7, 9}  # every line has one before any line has two
+
+
+def test_cap_message_counts_the_skipped_candidates_and_says_how_to_run_them(tmp_path):
+    repo = make_many_repo(tmp_path, 10)  # 20 candidates
+    detail = tmp_path / 'r.json'
+    done = mutate(repo, tmp_path, '--max-mutants', '5', '--jobs', '2', '--json', str(detail))
+    assert done.returncode == 0, done.stderr
+    assert summary(done.stdout)['mutants'] == '5'
+    assert 'capped at 5 mutants, 15 candidates skipped by the cap; --max-mutants 20 runs them all.' in done.stdout
+    assert json.loads(detail.read_text())['skipped_by_cap'] == 15
+    quiet = mutate(repo, tmp_path, '--max-mutants', '20', '--jobs', '2')
+    assert summary(quiet.stdout)['mutants'] == '20' and 'skipped by the cap' not in quiet.stdout
+
+
+def test_default_cap_is_30_and_the_setting_changes_it(tmp_path):
+    assert om.DEFAULT_MAX_MUTANTS == 30
+    repo = make_many_repo(tmp_path, 17)  # 34 candidates
+    done = mutate(repo, tmp_path, '--jobs', '4')
+    assert summary(done.stdout)['mutants'] == '30' and '4 candidates skipped by the cap' in done.stdout
+    (repo / '.claude').mkdir()
+    (repo / '.claude' / 'orion.json').write_text('{"mutate_max": 6}')
+    done = mutate(repo, tmp_path, '--jobs', '4')
+    assert summary(done.stdout)['mutants'] == '6' and '28 candidates skipped by the cap' in done.stdout
+
+
+@pytest.mark.parametrize('args', [['--jobs', '0'], ['--jobs', '-2'], ['--jobs', '65'], ['--jobs', 'many'],
+                                  ['--max-mutants', '0'], ['--max-mutants', '-1'], ['--max-mutants', 'x']])
+def test_jobs_and_cap_are_validated(tmp_path, args):
+    repo = make_repo(tmp_path)
+    (repo / 'calc.py').write_text(MODULE_V1.replace('value < low', 'value <= low'))
+    done = mutate(repo, tmp_path, *args)
+    assert done.returncode == 2 and 'mutants=' not in done.stdout
+    assert leftovers(tmp_path / 'tmpdir') == []
+
+
+@pytest.mark.parametrize('settings', ['{"mutate_jobs": "4"}', '{"mutate_jobs": true}', '{"mutate_jobs": 0}',
+                                      '{"mutate_max": 0}', '{"mutate_max": "9"}', '{"mutate_max": false}'])
+def test_bad_settings_for_jobs_and_cap_are_refused(tmp_path, settings):
+    repo = make_repo(tmp_path)
+    (repo / 'calc.py').write_text(MODULE_V1.replace('value < low', 'value <= low'))
+    (repo / '.claude').mkdir()
+    (repo / '.claude' / 'orion.json').write_text(settings)
+    done = mutate(repo, tmp_path)
+    assert done.returncode == 2 and 'must be an integer' in done.stderr
+
+
+# ------------------------------------------------------------------------------------------------ correction round 1
+# Findings of the independent review, one regression test each:
+#   timeouts under parallel load ........ test_parallel_load_does_not_turn_survivors_into_timeouts,
+#                                         test_timed_out_mutants_are_rerun_alone_and_only_that_run_counts
+#   orphaned grandchild on Windows ...... test_timeout_with_orphaned_grandchild
+#   runs really overlap, bounds ......... test_jobs_run_at_the_same_time, test_smallest_cap_and_largest_jobs_are_accepted
+#   cap starves an operator ............. test_cap_keeps_a_place_for_every_operator
+#   copies made from the live project ... test_extra_copies_come_from_the_first_copy_not_the_live_project
+#   docs ................................ test_help_says_when_to_use_one_job
+
+BURN = 'import time\nt = time.process_time()\nwhile time.process_time() - t < 1.0:\n    pass\n'
+BURN_CHECK = ('import subprocess, sys\nimport calc\n'
+              f'procs = [subprocess.Popen([sys.executable, "burn.py"]) for _ in range({os.cpu_count() or 4})]\n'
+              'sys.exit(max(p.wait() for p in procs))\n')
+
+
+def test_parallel_load_does_not_turn_survivors_into_timeouts(tmp_path):
+    """The suite of the project is CPU heavy: with several jobs every run is slower than the unloaded baseline that
+    set the timeout. Survivors must stay survivors."""
+    repo = make_repo(tmp_path, module='X = 1\n')
+    (repo / 'check.py').write_text(BURN_CHECK)
+    (repo / 'burn.py').write_text(BURN)
+    run_git(repo, 'add', '-A')
+    run_git(repo, 'commit', '-q', '-m', 'checker')
+    (repo / 'calc.py').write_text(many_functions(3))
+    results = {}
+    for jobs in ('1', '4'):
+        detail = tmp_path / f'j{jobs}.json'
+        done = mutate(repo, tmp_path, '--test-command', f'"{sys.executable}" check.py', '--jobs', jobs,
+                      '--max-mutants', '999', '--min-timeout', '1', '--timeout-factor', '2', '--json', str(detail))
+        assert done.returncode == 0, done.stderr
+        results[jobs] = json.loads(detail.read_text())
+    one, many = results['1'], results['4']
+    assert one['survived'] == 6 and one['timeout'] == 0 and one.get('rechecked', 0) == 0
+    assert many['survived'] == one['survived'] and many['timeout'] == 0, \
+        f"SURVIVORS BECAME TIMEOUTS UNDER LOAD: {many['timeout']}"
+    assert many.get('rechecked', 0) > 0  # the load was real: the re-run alone is what saved them
+
+
+def test_timed_out_mutants_are_rerun_alone_and_only_that_run_counts(tmp_path, monkeypatch, capsys):
+    repo = make_many_repo(tmp_path, 3)  # 6 mutants
+    real_run, calls = om.run_command, []
+
+    def slow_then_normal(*args, **kwargs):
+        if kwargs.get('stop') is None:
+            return real_run(*args, **kwargs)
+        calls.append(1)
+        if len(calls) <= 6:  # the whole parallel phase "times out"
+            return None, ''
+        return real_run(*args, **kwargs)  # the re-runs alone behave normally
+
+    monkeypatch.setattr(om, 'run_command', slow_then_normal)
+    detail = tmp_path / 'r.json'
+    code, _ = run_inproc(repo, monkeypatch, tmp_path, '--jobs', '2', '--max-mutants', '999', '--json', str(detail))
+    assert code == 0 and len(calls) == 12
+    data = json.loads(detail.read_text())
+    assert data['timeout'] == 0 and data['rechecked'] == 6 and data['killed'] + data['survived'] == 6
+    assert {m['status'] for m in data['details']} <= {'killed', 'survived'}
+    assert '6 mutants timed out under load' in capsys.readouterr().out
+
+
+def test_a_real_hang_still_counts_as_a_timeout_after_the_rerun(tmp_path):
+    repo = make_repo(tmp_path, module='X = 1\n')
+    (repo / 'check_it.py').write_text('import sys, time\nimport calc\n\nif calc.v() == 1:\n    sys.exit(0)\n'
+                                      'time.sleep(600)\n')
+    run_git(repo, 'add', '-A')
+    run_git(repo, 'commit', '-q', '-m', 'checker')
+    (repo / 'calc.py').write_text('def v():\n    return 1\n')
+    done = mutate(repo, tmp_path, '--test-command', f'"{sys.executable}" check_it.py', '--jobs', '2',
+                  '--min-timeout', '1', '--timeout-factor', '1')
+    assert done.returncode == 0, done.stderr
+    assert summary(done.stdout)['timeout'] == '2' and summary(done.stdout)['survived'] == '0'
+    assert '2 mutants timed out under load' in done.stdout
+
+
+MIDDLE = ('import subprocess, sys, time\nimport calc\nif calc.v() == 1:\n    sys.exit(0)\n'
+          '# the middle process starts the grandchild and exits at once: the grandchild loses its parent link\n'
+          "subprocess.Popen([sys.executable, 'mid.py', sys.argv[1]]).wait()\ntime.sleep(600)\n")
+MID = "import subprocess, sys\nsubprocess.Popen([sys.executable, 'child.py', sys.argv[1]])\n"
+CHILD = ("import os, sys, time\nopen(sys.argv[1] + '.pid', 'a').write(str(os.getpid()) + ' ')\nwhile True:\n"
+         "    open(sys.argv[1], 'a').write('x')\n    time.sleep(0.1)\n")
+
+
+def test_timeout_with_orphaned_grandchild(tmp_path):
+    """A grandchild whose parent already exited cannot be found by walking parent links (taskkill /T); the Job
+    Object on Windows holds it anyway."""
+    repo = make_repo(tmp_path, module='X = 1\n')
+    (repo / 'check_it.py').write_text(MIDDLE)
+    (repo / 'mid.py').write_text(MID)
+    (repo / 'child.py').write_text(CHILD)
+    run_git(repo, 'add', '-A')
+    run_git(repo, 'commit', '-q', '-m', 'checker')
+    (repo / 'calc.py').write_text('def v():\n    return 1\n')
+    heartbeat = tmp_path / 'hb.txt'
+    pidfile = Path(str(heartbeat) + '.pid')
+    done = mutate(repo, tmp_path, '--test-command', f'"{sys.executable}" check_it.py "{heartbeat}"', '--jobs', '2',
+                  '--min-timeout', '2', '--timeout-factor', '1')
+    try:
+        assert done.returncode == 0, done.stderr
+        size = heartbeat.stat().st_size
+        time.sleep(1.0)
+        assert heartbeat.stat().st_size == size, 'GRANDCHILD SURVIVED THE TIMEOUT KILL'
+    finally:
+        for pid in (pidfile.read_text().split() if pidfile.exists() else []):
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/F', '/PID', pid], capture_output=True)
+            else:
+                try:
+                    os.kill(int(pid), 9)
+                except OSError:
+                    pass
+
+
+STAMP = ('import os, sys, time\nimport calc\nstart = time.time()\ntime.sleep(1.0)\n'
+         "open(os.path.join(sys.argv[1], str(os.getpid())), 'w').write(f'{start} {time.time()}')\n")
+
+
+def test_jobs_run_at_the_same_time(tmp_path):
+    """Two jobs must really overlap: each test run records when it started and ended."""
+    repo = make_repo(tmp_path, module='X = 1\n')
+    (repo / 'stamp.py').write_text(STAMP)
+    run_git(repo, 'add', '-A')
+    run_git(repo, 'commit', '-q', '-m', 'checker')
+    (repo / 'calc.py').write_text('def v(x):\n    return x < 3\n')  # 2 mutants
+    stamps = tmp_path / 'stamps'
+    stamps.mkdir()
+    done = mutate(repo, tmp_path, '--test-command', f'"{sys.executable}" stamp.py "{stamps}"', '--jobs', '2',
+                  '--min-timeout', '30')
+    assert done.returncode == 0, done.stderr
+    spans = sorted(tuple(map(float, p.read_text().split())) for p in stamps.iterdir())
+    assert len(spans) == 3  # the canary exits at the import and writes nothing: one baseline run and two mutant runs
+    runs = spans[-2:]
+    assert runs[0][1] > runs[1][0], 'THE TWO JOBS RAN ONE AFTER THE OTHER'
+
+
+@pytest.mark.parametrize('args, mutants', [(['--max-mutants', '1'], '1'), (['--jobs', '64'], '4')])
+def test_smallest_cap_and_largest_jobs_are_accepted(tmp_path, args, mutants):
+    repo = make_many_repo(tmp_path, 2)  # 4 candidates
+    done = mutate(repo, tmp_path, *args)
+    assert done.returncode == 0, done.stderr
+    assert summary(done.stdout)['mutants'] == mutants
+    assert leftovers(tmp_path / 'tmpdir') == []
+
+
+def test_cap_keeps_a_place_for_every_operator():
+    mutants = ([fake('a.py', i, 'comparison') for i in range(1, 21)]
+               + [fake('a.py', 30 + i, 'boolean') for i in range(10)]
+               + [fake('a.py', 50, 'return'), fake('a.py', 51, 'negate-if'), fake('a.py', 52, 'remove-call'),
+                  fake('a.py', 53, 'remove-call')])
+    chosen, skipped = om.cap_mutants(mutants, 12)
+    counts = {op: sum(m.operator == op for m in chosen) for op in om.OPERATORS}
+    assert skipped == len(mutants) - 12
+    assert counts['return'] == counts['negate-if'] == 1, f'A LOW-PRIORITY OPERATOR WAS STARVED: {counts}'
+    assert counts['remove-call'] == 2  # two places each while there is room
+    assert counts['comparison'] >= 2 and counts['boolean'] >= 2
+    assert sum(counts.values()) == 12
+    tiny, _ = om.cap_mutants(mutants, 3)  # not enough room for every operator: priority decides who gets the place
+    assert sorted(m.operator for m in tiny) == ['boolean', 'comparison', 'return']
+
+
+def test_extra_copies_come_from_the_first_copy_not_the_live_project(tmp_path, monkeypatch):
+    repo = make_many_repo(tmp_path, 3)
+    real_run, real_copy, copies = om.run_command, om.copy_tree, []
+    state = {'baseline_done': False}
+
+    def edit_after_baseline(*args, **kwargs):
+        result = real_run(*args, **kwargs)
+        if len(args) > 3 and args[3] == om.BASELINE_TIMEOUT_S and result[0] == 0 and not state['baseline_done']:
+            (repo / 'late.py').write_text('LATE = 1\n')  # the project is edited while the jobs are being prepared
+            (repo / 'calc.py').write_text('def f0(x):\n    return "LATE EDIT"\n')
+            state['baseline_done'] = True
+        return result
+
+    def recording(root, files, dest):
+        real_copy(root, files, dest)
+        copies.append((Path(root), Path(dest), (Path(dest) / 'late.py').exists(),
+                       (Path(dest) / 'calc.py').read_text()))
+
+    monkeypatch.setattr(om, 'run_command', edit_after_baseline)
+    monkeypatch.setattr(om, 'copy_tree', recording)
+    monkeypatch.setattr(om, 'tripped', lambda *a, **k: False)  # the tripwire may report the edit; ignored here
+    run_inproc(repo, monkeypatch, tmp_path, '--jobs', '3', '--max-mutants', '999')
+    assert state['baseline_done'] and len(copies) == 3
+    first = copies[0][1]
+    for source, dest, has_late, calc in copies[1:]:
+        assert source == first, 'EXTRA COPY MADE FROM THE LIVE PROJECT'
+        assert not has_late and 'LATE EDIT' not in calc, 'LATE EDIT REACHED A COPY'
+
+
+def test_help_says_when_to_use_one_job():
+    done = subprocess.run([sys.executable, '-I', str(TOOL), '--help'], capture_output=True, text=True)
+    text = ' '.join(done.stdout.split())
+    assert '--jobs 1 when the tests share outside state' in text and 'full copy of the project' in text
