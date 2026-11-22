@@ -31,3 +31,14 @@ A written rule is context, not a lock. The real locks are tests and references f
 
 ## Communication with the user
 Only what matters: the verdict of each stage, the numbers, the decisions that are theirs, and which model was used and why. No unexplained jargon.
+
+**Cost table at the end of every code task that used subagents.** The final message ends with a small table:
+- the task and the risk level chosen;
+- one row per agent: role, model, tokens, minutes, and US$;
+- a total row.
+
+Rules for the table:
+- Tokens, minutes and model come from the hand-back notices or the rounds log, never estimated.
+- US$ is computed from the official per-model API prices. If the user is on a subscription plan, label it "API-price reference". If a price is not verified, leave the cell empty.
+- Say that the orchestrator's own tokens are not included.
+- A task done directly, without subagents, gets one line instead: "done directly, no agents".
