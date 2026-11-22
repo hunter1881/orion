@@ -8,7 +8,7 @@ import json
 import sys
 
 CORE = """The orion plugin is active in this project. Its process for product code:
-- Every change to product code gets a risk level first (skill orion:risk-levels). High: changed logic that deletes, moves or protects existing data or evidence; secrets or authentication; persistence, caches and their keys; concurrency (even in new code); spending; publishing. Medium: any other behavior change, including new code with no users. Low: docs, comments, names, new tests only.
+- Every change to product code gets a risk level first (skill orion:risk-levels). High: changed logic that deletes, moves or protects existing data or evidence; secrets or authentication; persistence that writes, migrates or deletes existing data, caches and their keys, concurrency (even in new code); spending; publishing. Medium: any other behavior change, including new code with no users. Low: docs, comments, names, new tests only.
 - Medium and High changes are built by a orion:software-engineer worker and reviewed by an independent orion:architecture-reviewer before the stage is approved (skill orion:orchestrate-stages). Low changes are done directly with the area's tests.
 - Fixes of blocking or major findings follow skill orion:correction-round (snapshot, red-green, sealed attacks).
 - Model per role: skill orion:subagent-models. Waiting, reading and unattended runs: skill orion:agent-efficiency.
