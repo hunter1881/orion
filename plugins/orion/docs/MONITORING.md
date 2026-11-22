@@ -1,0 +1,29 @@
+# Monitoring plan: does the model use the skills correctly?
+
+**Why:** in the 2026-11-21 benchmark, both B-lite and Superpowers skipped their own process when the request did not ask for it. Turning rules into on-demand skills adds the same risk: a skill that is never invoked is a rule that is never applied.
+
+## What is measured
+| Signal | Source | Healthy |
+|---|---|---|
+| A risk-level skill is invoked before a worker is launched | `usage_log.py` → `process-monitor` (`NO-RISK-SKILL`) | every session with a worker |
+| A reviewer is launched when a worker is launched | monitor (`NO-REVIEWER`) | every Medium or High session |
+| Workers carry a `Task:` line | monitor (`NO-TASK-LINE`) plus the split gate | 100% (the gate blocks the rest) |
+| Skills never invoked over a period | monitor, last line | none of risk-levels, orchestrate-stages or correction-round |
+| Always-on token cost | `claude --plugin-dir <plugin> plugin details orion` | ~1.3k tokens plus ~0.5k of session-start text, vs ~8k of global rules today |
+| Quality not lowered | a hidden acceptance test and `defects_after_approval` in the rounds log | equal to or better than global rules |
+
+Run: `python -I <plugin>/skills/process-monitor/scripts/monitor.py --project <name>`, or ask for the `orion:process-monitor` skill.
+
+## Trial protocol
+1. Install the plugin in one repo at project scope (see README).
+2. Avoid double loading: if the same rules also exist as user-level rules on that machine, disable one copy during the trial.
+3. Compare runs with and without the plugin on the same task with a hidden acceptance test: time, tokens and quality.
+4. Review the monitor output after each run. Any flag is a finding: fix the description, the preload or the session-start text, then run again.
+
+## Better or more efficient ways to evaluate (open questions)
+- **Session-start text vs CLAUDE.md:** the docs say static instructions belong in CLAUDE.md. A plugin cannot ship one, but the install could add a 5-line pointer to the project's CLAUDE.md. Compare whether that is followed better.
+- **Skill descriptions as triggers:** sharpen the descriptions of the skills that are never invoked, and measure again.
+- **Preloading vs on-demand:** preloading risk-levels into the agents costs ~2.3k tokens per launch. If the orchestrator already passes the level in the brief, it may be redundant. Measure.
+- **Gates instead of reminders:** every rule that was skipped twice should become a hook (as the task-split gate did).
+- **A UserPromptSubmit hook** that classifies the request ("does it touch product code?") and adds a one-line reminder only then. It could cost fewer tokens than the always-on text.
+- **Hybrid execution** (small Sonnet workers and one final Opus reviewer) is not in the plugin yet. Its benchmark was stopped by the user and is still to be measured.

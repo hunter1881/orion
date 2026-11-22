@@ -1,0 +1,14 @@
+{
+  "name": "orion-marketplace",
+  "description": "Marketplace for the Orion process plugin.",
+  "owner": {
+    "name": "Orion maintainers"
+  },
+  "plugins": [
+    {
+      "name": "orion",
+      "source": "./plugins/orion",
+      "description": "Risk-based multi-agent process with independent review, correction-round locks and process monitoring."
+    }
+  ]
+}

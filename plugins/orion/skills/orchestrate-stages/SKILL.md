@@ -1,0 +1,105 @@
+---
+name: orchestrate-stages
+description: "Procedure for orchestrating work with subagents by stages (assignment, construction, independent review, correction and approval), with locks and the right model. Use when planning or launching big work with subagents, or when receiving the report of a worker or reviewer."
+---
+
+# Orchestrate stages with subagents
+
+It is the complement of the skill `orion:multi-agent-orchestration`. The model of each subagent is chosen with skill `orion:subagent-models`.
+
+Basis, consulted on 2026-11-11 and 2026-11-12:
+- Anthropic, «Building effective agents»: orchestrator-workers and evaluator-optimizer.
+- Anthropic, «How we built our multi-agent research system».
+- Claude Code documentation: sub-agents, memory, hooks and permissions.
+
+## 1. The assignment (it is the only thing the subagent knows)
+The subagent does not see the conversation, so the assignment carries everything it needs:
+1. goal;
+2. measurable exit criteria;
+3. format of the answer;
+4. files and sources to start from, pointed to, not copied;
+5. tools that are worth using;
+6. limits: what not to touch, what was already ruled out, what the user decides;
+7. an effort budget proportional to the task;
+   - **Keep it short (decision 2026-11-16):** the subagent already loads CLAUDE.md, the state file and the rules. Point to files instead of retelling them, and ask for a report of at most ~30 lines with numbers and paths (detail goes to a file).
+8. the **risk level** (high, medium or low) and the trigger that activated it, according to the skill `orion:risk-levels`. At low level no reviewer is launched: the orchestrator reads the diff and runs lint and tests of the area.
+
+**If the task deletes, moves or protects data, or receives paths**, the first assignment asks to follow the skill `orion:threat-analysis` and deliver its table. At High the reviewer attacks all the rows in the first pass; at Medium it attacks only the rows the worker's tests do not cover. Lesson of 2026-11-12: without that, a phase went back and forth 6 times, one finding of the same family per round.
+
+## 2. Cycle of each stage
+1. **Assignment.**
+2. **The worker builds.** Before delivering, it tries to break its own tests and reports how many traps detected them.
+3. **The reviewer verifies on its own.** Runs the tests itself and judges the result, not the path.
+4. **If it rejects, the same worker fixes.** It is written to by message so that it keeps its context.
+   - Before writing to it, the orchestrator takes the snapshot of the delivered code (`snapshot <etapa>-r<N>`) and gives the worker and the reviewer the ref, the commit id of the snapshot and the digest of the reviewer's seal. The detail is in the skill `orion:correction-round`.
+   - It is given the reviewer's attack scripts, and it runs them without modifying them before delivering again.
+   - Each hole found becomes a permanent test.
+   - It first runs the tests of the touched area, and the full suite only once at the end.
+   - Then it goes back to the **same** reviewer.
+**Task size (2026-11-20):** split work into tasks a worker finishes in about 15 minutes;
+- **Before sending any assignment, split it (decision 2026-11-20):** one task per family of findings or per independent piece (for example «close the 3 major findings» and «route the 4 unsafe writes through the write gate»), each to a **fresh** agent that starts from the stage state file. Reason, measured on the faster-render round 2 worker (Opus, one big task): its context grew from 49k to 216k tokens, 40 of 102 calls were searching code, US$ 5.7 API-equivalent. Expected saving of a split: a third to a half (an estimate until measured). Tag split tasks with `split` in the `nota` of `RONDAS.csv` so the saving is measured, not assumed. Every worker brief carries a line `Task: N of M` or `Task: single, reason: <why>`; the `plugin hook `split_task_gate.py`` blocks a `software-engineer` launch without it (global since 2026-11-21).
+- A worker may chain tasks only when they are small and share the same files; otherwise each task gets a fresh agent. The stage state file is kept current after each task; the orchestrator commits what was approved. A small project (one module, under ~500 lines) is one worker, not several stages.
+
+**One review per stage (decision 2026-11-16, to save time and tokens):**
+   - The reviewer checks the diff and the risky paths, and skips style («a reviewer asked to find problems always finds something»).
+   - «Approved with minor changes»: the orchestrator applies the minors itself and runs the area's tests. No new round.
+   - A second round only for blocking or major findings, and it measures only the fix.
+   - **Round cap (decision 2026-11-20, from the rounds log):** a 3rd round only for a blocking or major finding of round 2, measuring only that fix. There is no 4th round: the orchestrator brings the user the choice (re-scope the task, change the model, or accept with a recorded risk). Data: round 3 found 4 blocking/major in 8 rounds; round 4 found 0 in 3 rounds for 0.64 M tokens.
+   - This section is the only place for these review rules; rules and agents point here.
+5. **Before the approval counts**, a stage that changes what the product shows or sounds needs the full real output reviewed whole and seen by the user; a new command needs one real run on the user's machine (skill `orion:risk-levels`, «Real use before merge», with its evidence).
+6. **With the approval** the stage is integrated (workers and reviewers never commit; when and how changes are committed and pushed is set by the user in each environment; this plugin does not set or enforce it) and the project state is updated. Only then does the next stage start.
+
+**Rounds log (topic E of the audit, 2026-11-13):** when closing each round, of worker or of reviewer, the orchestrator adds a row to the project's rounds CSV (one of `contexto/RONDAS.csv`, `ROUNDS.csv`, `RONDAS.csv` or `docs/ROUNDS.csv`, the places the `rounds_reminder` hook reads; if the project has none, create `ROUNDS.csv`). Columns: `fecha,etapa,ronda,rol,modelo,nivel,veredicto,bloqueantes,mayores,menores,rojo_verde,tokens,duracion_min,defectos_tras_aprobar,nota,agente,tool_uses,mutantes` (`agente` = the subagent id, added 2026-11-18; `tool_uses` and `mutantes` added 2026-11-20). It is the only cost log (`reports/agent_costs.csv` is history, no new rows).
+- `tokens`, `duracion_min` and `tool_uses` come from the hand-back notice, or from `python -I ${CLAUDE_SKILL_DIR}/../agent-cost-audit/scripts/round_usage.py <subagents folder> <agent id>`. Nothing is estimated: what is not known stays empty. Quote any `nota` that contains a comma.
+- `mutantes` = `detected/survivors` of the mutant pass of that round (worker at Medium, reviewer at High); empty if none ran.
+- Fixed values (new rows, checked by the SessionStart hook): `rol` worker, reviewer, orchestrator, visual-reviewer, scene-planner, user; `nivel` low, medium, high; `veredicto` delivered, approved, approved-with-minors, rejected, stopped.
+- **Defects after approval (2026-11-18: the column had stayed empty in 88 of 88 rows, because nothing asked for it after the approval).** Whenever a later stage, a photo gate, a visual review or the user finds a defect in code or look that a stage already approved, the orchestrator adds it to that stage's approval row (count + one line in `nota` with the commit that fixed it). When the next stage in the same area closes with none, it writes 0; and when the user approves a full render of an area, every approval of that area still empty gets 0. Empty means «not checked yet», 0 means «checked, none».
+- In this project a SessionStart hook (`.claude/hooks/rounds_reminder.py`) lists finished rounds without a row and approvals still unchecked; clear that list before launching the next stage.
+
+If after two rounds the findings are still of the same family, the orchestrator changes the assignment: it asks to close the whole class, not the case.
+
+## 3. Verify before believing
+- The orchestrator checks by itself at least one key number of each report, such as a hash, a test count or a restored file.
+- No stage is considered finished with red tests, with skipped checks or with references regenerated to cover up a difference.
+- A red-green that cannot be verified, because there is no snapshot of the previous code, is reported as «not verifiable». It is never taken as verified.
+
+## 4. Investigate when needed (Context7 and the web)
+**Yes:**
+- when using a library, API, CLI or configuration for the first time, or after some time;
+- when in doubt about version, syntax or license;
+- before a decision that is hard to reverse;
+- when something fails with no obvious cause;
+- when the assignment asks for it.
+
+**Not needed:** for the project's own logic, for mechanical changes, for what was already verified in the same task, or for general concepts.
+
+A better idea is proposed with its source and its date; it is not applied silently. APIs, versions or licenses are not invented.
+
+## 5. Parallel
+- Independent tasks go in parallel, 3 to 5 at a time. Stages that depend on each other go in order.
+- **On the same working tree**, there are three options:
+  - a worktree or a branch per phase;
+  - files that do not cross and are committed separately;
+  - in parallel, only what does not touch code: research, inventories and reviews.
+- Lesson of 2026-11-11: two phases at once mixed their changes, and an invalid TOML from one broke the tests of the other while the reviewer was measuring.
+- Code that a reviewer is measuring at that moment is not modified.
+
+### Direct branch or worktrees (decision 2026-11-13)
+A worktree is a separate copy of the repository, on its own branch. The orchestrator decides the form in each assignment and tells the user in one line, with the reason.
+
+| Situation | Form |
+|---|---|
+| A single code task at a time, or in parallel only what does not touch code | **Direct branch** (the usual one) |
+| 2 or more code tasks in parallel that touch different files | **One worktree per task** (`isolation: "worktree"` of the agent) |
+| A worker fixes while another reviewer measures something else | **Worktree** for the worker |
+| Experiment that may be discarded | **Worktree**: it is deleted without touching the branch |
+| Several tasks on the **same file** | **In order**, direct branch or a single worktree. In parallel they collide when merging |
+| The task needs data that git does not store (audio, `.venv`, caches, untracked evidence) | Direct branch, or the assignment says how to reach that data from the worktree, read-only |
+
+**Worktree rules:**
+- **Before the first use on a machine,** check with `git worktree list` where it landed. If it falls on a disk the environment restricts (for example a full system drive), it is moved or not used.
+- **Each worktree has its own environment** (for example `uv sync`). The tools' cache goes on the allowed disk.
+- **Shared files** (a configuration TOML, the project state): each task writes only in its own section, so that merging does not collide.
+- **Only what the reviewer approved is merged,** one worktree at a time. After each merge: the fast tests plus any set the project's rules make mandatory; the slow tier only if the merge resolved code conflicts or touched code the slow tests exercise. Any collision is resolved before the next merge.
+- **Commits and pushes follow the user's environment rules**, as on the direct branch. When finished, the worktree and its branch are deleted.
+- **Heavy processes on the same machine** (browser, render) continue to be limited even if each task has its own copy.
