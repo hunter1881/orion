@@ -1134,7 +1134,7 @@ def test_cap_message_counts_the_skipped_candidates_and_says_how_to_run_them(tmp_
     done = mutate(repo, tmp_path, '--max-mutants', '5', '--jobs', '2', '--json', str(detail))
     assert done.returncode == 0, done.stderr
     assert summary(done.stdout)['mutants'] == '5'
-    assert 'capped at 5 mutants, 15 candidates skipped by the cap; --max-mutants 20 runs them all.' in done.stdout
+    assert 'capped at 5 mutants, 15 candidates skipped by the cap; --max-mutants 20 runs them all (in a review, only when the orchestrator asks).' in done.stdout
     assert json.loads(detail.read_text())['skipped_by_cap'] == 15
     quiet = mutate(repo, tmp_path, '--max-mutants', '20', '--jobs', '2')
     assert summary(quiet.stdout)['mutants'] == '20' and 'skipped by the cap' not in quiet.stdout

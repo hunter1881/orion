@@ -742,7 +742,7 @@ def run(args):
     mutants, skipped = cap_mutants(mutants, max_mutants)
     if skipped:
         print(f'orion-mutate: capped at {max_mutants} mutants, {skipped} candidates skipped by the cap; '
-              f'--max-mutants {max_mutants + skipped} runs them all.')
+              f'--max-mutants {max_mutants + skipped} runs them all (in a review, only when the orchestrator asks).')
     args.skipped = skipped
     base = args.workdir or settings.get('mutate_workdir')
     if base is not None and not isinstance(base, str):
