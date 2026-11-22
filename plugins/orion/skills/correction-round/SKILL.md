@@ -10,7 +10,7 @@ description: "Locks for a correction round between worker and reviewer. Covers t
 - the worker adapted the reviewer's scripts;
 - an assertion was removed without declaring it.
 
-**Tool:** `python -I ${CLAUDE_SKILL_DIR}/scripts/round_guard.py <subcomando>`.
+**Tool:** `python -I ${CLAUDE_SKILL_DIR}/scripts/round_guard.py <subcommand>`.
 - Uses only the standard library.
 - Never writes to the working tree, the real index or the branches.
 - Its tests are in `scripts/test_round_guard.py`.
@@ -27,24 +27,24 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
 
 ## Who does what
 **Orchestrator:**
-- Before sending the corrections, runs `snapshot <etapa>-r<N>`, which saves the code as delivered by round N.
+- Before sending the corrections, runs `snapshot <stage>-r<N>`, which saves the code as delivered by round N.
 - Gives the worker and the reviewer the ref, the commit id of the snapshot and the digest of the seal.
 - If there is no snapshot, the red of that round is **«not verifiable»** and it is said so. It is not reconstructed or invented.
 
 **Reviewer**, when closing each review:
-- Saves that round's scripts in its own subfolder, `<ataques>/<etapa>-r<N>/`.
+- Saves that round's scripts in its own subfolder, `<attacks>/<stage>-r<N>/`.
 - Seals it with `seal` and gives the digest.
 - For a new version it uses `seal --reason "..." --accept <archivo>`, once for each changed or missing file it reviewed. Without `--accept`, `seal` refuses to cover up changes made by others.
 
 **Worker:**
 1. **Never runs `snapshot` or `seal`.** If no snapshot was given, its red is «not verifiable».
 2. Reproduces each finding with the reviewer's script, **as is**. If the script is wrong, it does not edit it: it writes the reason and leaves the proposed version in its own folder.
-3. Writes the regression test, fixes and runs `red-green --base <ronda>`.
+3. Writes the regression test, fixes and runs `red-green --base <round>`.
    - `--expect` is the message, value or detail that **only this defect** produces, for example `"STALE ENTRY KEPT"` or `"-1 != 5"`.
    - The tool rejects a generic pattern (`AssertionError`, `Error`, `FAILED`…).
    - If the pattern appears only in the code that the traceback prints, the result is «AMBIGUOUS REASON».
 4. Runs the tests of the touched area and, at the end, the full suite once.
-5. Runs `assert-diff --base <ronda>` and declares each line that comes out.
+5. Runs `assert-diff --base <round>` and declares each line that comes out.
 6. Delivers these two tables:
 
 | Finding | Test (file::name) | `red-green` command | Verdict | Expected reason (`--expect`) |
@@ -71,8 +71,8 @@ round_guard.py snapshot 4b1-r1
 round_guard.py red-green --base 4b1-r1 --expect "STALE ENTRY KEPT" --workdir <existing temporary folder> \
     --scope software --cwd software --overlay software/tests/x/test_y.py \
     --report <temporary folder>/rg_B1.json -- uv run pytest tests/x/test_y.py::test_z -q
-round_guard.py seal <ataques>/4b1-r1 [--reason "..." --accept archivo.py]
-round_guard.py verify <ataques>/4b1-r1 --digest <sha256>
+round_guard.py seal <attacks>/4b1-r1 [--reason "..." --accept file.py]
+round_guard.py verify <attacks>/4b1-r1 --digest <sha256>
 round_guard.py assert-diff --base 4b1-r1 --paths software/tests
 ```
 - `--base` only accepts a snapshot (`refs/rounds/NAME`), never a branch with the same name. To compare against any commit, `--base-commit <commit>` is used, and the report says so.
@@ -95,7 +95,7 @@ It is conservative on purpose: **any change in test code that already existed is
   - in new code, even if it is a new file: a `conftest.py`, module-level code, a `pytest_*` hook, an `autouse` fixture and a fixture that takes the name of one that already existed.
 - **JS/TS and C#**: each removed or changed line of an existing test file.
 - **Always:** test files renamed, moved or deleted; non-code references changed (golden, data); and any change in the whole test configuration section: `[tool.pytest.*]` and the `pytest11` entries of `pyproject.toml`, `[pytest]` or `[tool:pytest]` of `pytest.ini`, `tox.ini` and `setup.cfg`, and the `jest`, `vitest` or `scripts.test` keys of `package.json`. The whole section is compared, without a list of «dangerous» keys.
-- **Outside its scope:** thresholds that live outside the tests, such as `config/`. Those are reviewed with `git diff <foto> -- config/`.
+- **Outside its scope:** thresholds that live outside the tests, such as `config/`. Those are reviewed with `git diff <snapshot> -- config/`.
 
 ## Honest limits
 - **Red-green** proves that the test distinguishes the code from before from the code after, not that it covers everything. A test that only confirms a new name, with a specific `--expect`, can pass. That is why the reviewer reads the test and its mutants follow.

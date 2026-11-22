@@ -21,6 +21,7 @@ It replaces about 8k tokens of always-loaded global rules with about 1.8k tokens
   - subagent stop report.
 
   Their tests are in `hooks/tests/`.
+- `docs/WORKFLOW.md` shows the flow end to end, with diagrams.
 - `docs/decisions/` holds the evidence behind the rules.
 - `docs/MONITORING.md` explains how to check that the skills are actually used, and which alternatives to evaluate.
 
