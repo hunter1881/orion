@@ -1,6 +1,7 @@
 """PreToolUse (Write|Edit|MultiEdit|NotebookEdit): the architecture-reviewer subagent is read-only on the project.
 
-Allowed for that agent (relative to the project root): .claude/agent-memory/architecture-reviewer/, .cache/, .tmp/
+Allowed for that agent (relative to the project root): its memory folder (.claude/agent-memory/architecture-reviewer/
+or the namespaced .claude/agent-memory/orion-architecture-reviewer/), .cache/ and .tmp/
 Other agents and the main session pass untouched (the hook keys on `agent_type` from the hook input).
 Plugin agents cannot carry their own hooks, so this lives in the plugin's hooks.json.
 Known gap: writes through Bash/PowerShell are not inspected.
@@ -10,7 +11,8 @@ import json
 import os
 import sys
 
-ALLOWED = ('.claude/agent-memory/architecture-reviewer/', '.cache/', '.tmp/')
+ALLOWED = ('.claude/agent-memory/architecture-reviewer/', '.claude/agent-memory/orion-architecture-reviewer/',
+           '.cache/', '.tmp/')
 
 
 def main():

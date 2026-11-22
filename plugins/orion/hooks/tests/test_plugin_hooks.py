@@ -22,6 +22,8 @@ def run(script, payload, env=None, args=()):
     ('orion:architecture-reviewer', '.claude/agent-memory/architecture-reviewer/MEMORY.md', 0),
     ('orion:architecture-reviewer', '.cache/reviewer/a1.py', 0),
     ('architecture-reviewer', '.tmp/x.py', 0),
+    ('orion:architecture-reviewer', '.claude/agent-memory/orion-architecture-reviewer/MEMORY.md', 0),
+    ('orion:architecture-reviewer', '.claude/agent-memory/orion-software-engineer/MEMORY.md', 2),
     ('orion:architecture-reviewer', 'src/app.py', 2),
     ('orion:architecture-reviewer', '../outside.txt', 2),
     ('orion:architecture-reviewer', '.cache/../src/app.py', 2),

@@ -62,13 +62,18 @@ python -m pytest hooks/tests skills/correction-round/scripts -q
 ## Not part of this plugin, on purpose
 **Commits, pushes and their permissions belong to each environment.** The plugin never blocks, gates or logs a commit or a push. If you want protections such as asking before `git push --force` or requiring a review trailer, configure them in that machine's or repo's own settings and hooks.
 
-## Rounds log reminder
-`rounds_reminder.py` reads `ROUNDS.csv` or `docs/ROUNDS.csv`. Optional `.claude/orion.json`:
+## Rounds log
+- `rounds_log.py` (PostToolUse on Agent, SubagentStop) appends one row per finished worker or reviewer with the measured fields: date, role, model, agent id, tokens (the context of the final request, as `totalTokens`), minutes and tool uses. One row per agent id; append-only under a lock file.
+- `orion-round <agent-id> --stage S --round N --level L --verdict V ...` (in `bin/`, with a `.cmd` shim for Windows) sets the judgment fields of that row; each option replaces its field. `orion-round --set-defects <agent-id> N` records defects found later. Run `orion-round --help` for all options.
+- `rounds_reminder.py` (SessionStart) lists finished rounds without a row and approvals not yet checked.
+- Design and threat table: `docs/ROUNDS_LOG.md`.
+
+Both read `ROUNDS.csv` or `docs/ROUNDS.csv` (the hook creates `ROUNDS.csv` when neither exists). Optional `.claude/orion.json`:
 ```json
 {
   "rounds_log": "path/to/rounds.csv",
   "rounds_tracked_agents": ["my-extra-agent"]
 }
 ```
-- `rounds_log` sets another log location.
+- `rounds_log` sets another log location: a relative `.csv` path inside the project.
 - `rounds_tracked_agents` adds subagent types to watch, besides the worker and the reviewer.

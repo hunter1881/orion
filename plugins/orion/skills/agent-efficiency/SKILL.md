@@ -22,7 +22,7 @@ Decision 2026-11-18, after measuring 69 subagent transcripts of one project: 19%
 - **Least tools:** an agent that never uses a connector withholds it (`disallowedTools: mcp__<server>`).
 - **Split big stages at natural seams**, each a fresh agent. No hard token cap: a cut task leaves the project's stage state file current (the project's own stage file; where the project defines none, a `HANDOFF.md`: done, pending, commands, files, decisions, traps) and stops only at a clean point.
 - **Resume the same reviewer** for a re-review when the gap is short; after a long gap a fresh reviewer with only the diff and the findings may be cheaper.
-- **Measure every hand-back:** tool uses, tokens and minutes of each agent go to the project's single rounds log, taken from the hand-back notice or from `${CLAUDE_SKILL_DIR}/../agent-cost-audit/scripts/round_usage.py`, never estimated, so savings are proven, not assumed.
+- **Measure every hand-back:** tool uses, tokens and minutes of each worker and reviewer go to the project's single rounds log, written by the plugin hook `rounds_log.py` from the native telemetry (or, for background agents, the agent transcript), never estimated, so savings are proven, not assumed.
 - **Agents do not copy this rule** into their definitions; they point here and add only their project's paths.
 
 ## Not adopted (on purpose)

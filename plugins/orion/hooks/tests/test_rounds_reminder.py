@@ -138,7 +138,7 @@ def test_extra_tracked_agents_come_from_settings(tmp_path):
 
 def test_bad_settings_fall_back_to_defaults(tmp_path):
     project, sessions = setup(tmp_path, "2026-11-17,s,1,reviewer,sonnet,medium,approved,,,,,,,,,a1b2c3d4e5\n")
-    for bad in ("{bad", "5", "[]", '{"rounds_log": 7, "rounds_tracked_agents": "x"}'):
+    for bad in ("{bad", "5", "[]", '{"rounds_tracked_agents": "x"}'):
         settings(project, bad)
         out = run(project, sessions)
         assert out.returncode == 0 and "1 approval(s)" in out.stdout

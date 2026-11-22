@@ -4,8 +4,9 @@ Why: in practice a written rule did not keep the rounds log up to date (no rows 
 defect column empty in every row). The defect column is what proves a lighter process did not lower quality, so this
 makes the gap visible at every session start.
 
-The log is `rounds_log` from `.claude/orion.json` when set, else the first that exists of LOG_CANDIDATES; no log means
-nothing to report (silent exit 0). Extra subagent types to track can be listed in `rounds_tracked_agents`.
+The log is found by rounds_log.resolve_log, the same rule the writer hook uses (`rounds_log` from `.claude/orion.json`
+when set, else the first that exists of ROUNDS.csv and docs/ROUNDS.csv); no log means nothing to report (silent
+exit 0), and a `rounds_log` setting the writer refuses is reported, because then no row is being written. Extra subagent types to track can be listed in `rounds_tracked_agents`.
 Expected columns include: date, stage, round, role, level, verdict, defects_after_approval, agent.
 
 What it reports (stdout, added to the session context; nothing when there is nothing to report):
@@ -25,9 +26,12 @@ import re
 import sys
 from pathlib import Path
 
-LOG_CANDIDATES = ('ROUNDS.csv', 'docs/ROUNDS.csv')
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script folder; this one is the plugin's own
+
+import rounds_log  # noqa: E402
+
 FIELDS = ('date', 'stage', 'round', 'role', 'level', 'verdict', 'defects_after_approval', 'agent')
-TRACKED_TYPES = {'software-engineer', 'architecture-reviewer'}
+TRACKED_TYPES = set(rounds_log.ROLE_BY_TYPE)
 APPROVAL_PREFIX = 'approv'
 MAX_LISTED = 12
 FIXED_VALUES = {
@@ -36,29 +40,13 @@ FIXED_VALUES = {
     'verdict': {'delivered', 'approved', 'approved-with-minors', 'rejected', 'stopped'},
 }
 AGENT_ID = re.compile(r'a[0-9a-f]{8,}')
-SETTINGS = Path('.claude') / 'orion.json'
-
-
-def settings(project_dir: Path) -> dict:
-    try:
-        value = json.loads((project_dir / SETTINGS).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
 def find_log(project_dir: Path):
-    configured = settings(project_dir).get('rounds_log')
-    candidates = ([configured] if isinstance(configured, str) and configured.strip() else []) + list(LOG_CANDIDATES)
-    for rel in candidates:
-        if (project_dir / rel).is_file():
-            return project_dir / rel
-    return None
+    log = rounds_log.resolve_log(project_dir)
+    return log if log.is_file() else None
 
 
 def tracked_types(project_dir: Path) -> set:
-    extra = settings(project_dir).get('rounds_tracked_agents')
-    return TRACKED_TYPES | ({str(x) for x in extra} if isinstance(extra, list) else set())
+    return rounds_log.tracked_types(project_dir)
 
 
 def iso(value):
@@ -138,11 +126,14 @@ def off_values(rows):
 
 
 def report(project_dir: Path, transcripts_dir: Path) -> list:
-    log = find_log(project_dir)
+    try:
+        log = find_log(project_dir)
+    except rounds_log.LogError as exc:
+        return [f'Rounds log: no rows are being written: {exc}']
     if log is None:
         return []
     rows = read_rows(log)
-    name = log.relative_to(project_dir).as_posix()
+    name = Path(os.path.relpath(log, os.path.realpath(project_dir))).as_posix()
     missing, start = missing_agents(rows, transcripts_dir, tracked_types(project_dir))
     unchecked = unchecked_approvals(rows, start)
     off = off_values(rows)

@@ -1,0 +1,8 @@
+#!/bin/sh
+# orion-round: set the judgment fields of a rounds-log row. Implementation: hooks/orion_round.py.
+# Prefers `python` (on Windows `python3` may be the Microsoft Store stub), else `python3`.
+here=$(dirname "$0")
+if command -v python >/dev/null 2>&1; then
+  exec python -I "$here/../hooks/orion_round.py" "$@"
+fi
+exec python3 -I "$here/../hooks/orion_round.py" "$@"

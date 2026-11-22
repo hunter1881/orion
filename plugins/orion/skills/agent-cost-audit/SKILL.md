@@ -14,4 +14,4 @@ Rule behind it: skill `orion:agent-efficiency`. Measure first; change the proces
 4. Report to the user: the numbers, the biggest avoidable share, and one or two concrete fixes. Do not change configuration without the user's decision.
 
 ## One agent, for its rounds-log row
-`python -I ${CLAUDE_SKILL_DIR}/scripts/round_usage.py "<.../<session-id>/subagents>" <agent id>` prints `tool_uses`, `tokens` and `minutes` for that agent, the same measures as the hand-back notice. Use it when the notice is missing (resumed agents, a cut session) instead of estimating.
+`python -I ${CLAUDE_SKILL_DIR}/scripts/round_usage.py "<.../<session-id>/subagents>" <agent id>` prints `tool_uses`, `tokens` and `minutes` for that agent, the same measures as the hand-back notice. Worker and reviewer rows are written by the plugin hook `rounds_log.py`, so this is for other agents or checks. Both use the same `tokens` measure: the context of the last request.

@@ -45,6 +45,27 @@
             "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/usage_log.py\""
           }
         ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_log.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_log.py\"",
+            "timeout": 30
+          }
+        ]
       }
     ]
   }
