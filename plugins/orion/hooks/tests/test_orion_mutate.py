@@ -12,6 +12,7 @@ Guards, each against a tiny git repository built in tmp_path:
     run, deleting a folder that is not ours.
 Scripts run as processes (python -I), as the wrapper runs them.
 """
+import ctypes
 import hashlib
 import json
 import os
@@ -1365,3 +1366,211 @@ def test_help_says_when_to_use_one_job():
     done = subprocess.run([sys.executable, '-I', str(TOOL), '--help'], capture_output=True, text=True)
     text = ' '.join(done.stdout.split())
     assert '--jobs 1 when the tests share outside state' in text and 'full copy of the project' in text
+
+
+# ------------------------------------------------------------------------------------------------ Job Object race
+# The child must be in the job before it runs any code (CREATE_SUSPENDED, assign, resume). Tests:
+#   grandchild spawned at the first instruction ... test_grandchild_spawned_at_the_first_instruction_dies_with_the_job
+#   assign fails: no suspended child left ......... test_failed_assign_kills_the_suspended_child_and_falls_back
+#   resume fails: no suspended child left ......... test_failed_resume_kills_the_suspended_child_and_raises
+
+FIRST_INSTRUCTION = ("import subprocess, sys, time\n"
+                     "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+                     "open(sys.argv[1], 'w').write(str(g.pid))\ntime.sleep(600)\n")
+windows_only = pytest.mark.skipif(os.name != 'nt', reason='Job Objects are Windows only')
+
+
+def pid_alive(pid):
+    out = subprocess.run(['tasklist', '/FI', f'PID eq {pid}', '/NH'], capture_output=True, text=True).stdout
+    return str(pid) in out
+
+
+@windows_only
+def test_grandchild_spawned_at_the_first_instruction_dies_with_the_job(tmp_path, monkeypatch):
+    """The race: between Popen and AssignProcessToJobObject the child could already spawn a grandchild outside the
+    job. The assign call is slowed down by 1 s (the window made wide and deterministic): a child that already runs
+    spawns its grandchild inside that window; a child created suspended cannot."""
+    real_assign = om._kernel32.AssignProcessToJobObject
+
+    def slow_assign(job, process):
+        time.sleep(1.0)
+        return real_assign(job, process)
+
+    monkeypatch.setattr(om._kernel32, 'AssignProcessToJobObject', slow_assign, raising=False)
+    script, pidfile = tmp_path / 'first.py', tmp_path / 'grandchild.pid'
+    script.write_text(FIRST_INSTRUCTION)
+    try:
+        code, _ = om.run_command([sys.executable, str(script), str(pidfile)], str(tmp_path), os.environ.copy(),
+                                 3.0, False)  # no pipe: an escaped grandchild must not block the kill
+        assert code is None  # timed out: the whole tree was killed
+        pid = int(pidfile.read_text())
+        time.sleep(0.5)
+        assert not pid_alive(pid), 'GRANDCHILD ESCAPED THE JOB OBJECT'
+    finally:
+        if pidfile.exists():
+            subprocess.run(['taskkill', '/F', '/PID', pidfile.read_text()], capture_output=True)
+
+
+class RecordingPopen(subprocess.Popen):
+    made = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        RecordingPopen.made.append(self)
+
+
+@windows_only
+def test_failed_assign_kills_the_suspended_child_and_falls_back(tmp_path, monkeypatch):
+    RecordingPopen.made = []
+    monkeypatch.setattr(om.subprocess, 'Popen', RecordingPopen)
+    monkeypatch.setattr(om, '_assign_to_job', lambda job, proc: False)
+    code, out = om.run_command([sys.executable, '-c', 'print("ran")'], str(tmp_path), os.environ.copy(), 30.0, True)
+    assert len(RecordingPopen.made) == 2
+    suspended = RecordingPopen.made[0]
+    assert suspended.poll() is not None, 'SUSPENDED CHILD LEFT BEHIND'
+    assert code == 0 and out.strip() == 'ran'  # the documented fallback: started again without a job
+
+
+@windows_only
+def test_failed_resume_kills_the_suspended_child_and_raises(tmp_path, monkeypatch):
+    RecordingPopen.made = []
+    monkeypatch.setattr(om.subprocess, 'Popen', RecordingPopen)
+
+    def broken_resume(proc):
+        raise OSError('resume failed')
+
+    monkeypatch.setattr(om, '_resume_process', broken_resume)
+    with pytest.raises(OSError, match='resume failed'):
+        om.run_command([sys.executable, '-c', 'print("ran")'], str(tmp_path), os.environ.copy(), 30.0, True)
+    assert len(RecordingPopen.made) == 1 and RecordingPopen.made[0].poll() is not None, \
+        'SUSPENDED CHILD LEFT BEHIND'
+
+
+# ------------------------------------------------------------------------------------------------ Job Object cleanup
+# Review minors: handles never leak, an interrupted spawn leaves nothing, error paths of the Windows helpers.
+#   Popen raises after the job exists ........ test_failed_launch_closes_the_job_handle
+#   exception inside the assign .............. test_exception_while_assigning_kills_the_suspended_child
+#   exception after a successful resume ...... test_exception_after_resume_does_not_hang_on_a_pipe_holding_grandchild
+#   handles per run .......................... test_no_handle_is_leaked_by_any_path
+#   OpenProcess / snapshot failures .......... test_open_process_failure_falls_back_without_a_job,
+#                                              test_snapshot_failure_kills_the_child_and_raises
+
+
+def handle_count():
+    count = ctypes.c_ulong()
+    ctypes.WinDLL('kernel32').GetProcessHandleCount(ctypes.c_void_p(-1), ctypes.byref(count))
+    return count.value
+
+
+def run_pass(tmp_path, capture=True):
+    return om.run_command([sys.executable, '-c', 'pass'], str(tmp_path), os.environ.copy(), 30.0, capture)
+
+
+@windows_only
+def test_no_handle_is_leaked_by_any_path(tmp_path, monkeypatch):
+    def broken(*args):
+        raise OSError('x')
+
+    paths = {'ok': lambda: run_pass(tmp_path),
+             'assign fails': lambda: (monkeypatch.setattr(om, '_assign_to_job', lambda j, p: False), run_pass(tmp_path),
+                                      monkeypatch.undo()),
+             'resume fails': lambda: (monkeypatch.setattr(om, '_resume_process', broken), run_pass(tmp_path),
+                                      monkeypatch.undo()),
+             'no such exe': lambda: om.run_command([str(tmp_path / 'no-such.exe')], str(tmp_path),
+                                                   os.environ.copy(), 30.0, True)}
+    for label, path in paths.items():
+        try:
+            path()
+        except OSError:
+            pass
+        before = handle_count()
+        for _ in range(15):
+            try:
+                path()
+            except OSError:
+                pass
+        assert handle_count() - before <= 2, f'HANDLE LEAK on path: {label}'  # 15 leaks would show as +15 or more
+
+
+@windows_only
+def test_failed_launch_closes_the_job_handle(tmp_path):
+    closed = []
+    real_close = om._kernel32.CloseHandle
+    om._kernel32.CloseHandle = lambda h: (closed.append(h), real_close(h))[1]
+    try:
+        with pytest.raises(OSError):
+            om.run_command([str(tmp_path / 'no-such.exe')], str(tmp_path), os.environ.copy(), 30.0, True)
+    finally:
+        om._kernel32.CloseHandle = real_close
+    assert closed, 'JOB HANDLE NOT CLOSED AFTER A FAILED LAUNCH'
+
+
+@windows_only
+def test_exception_while_assigning_kills_the_suspended_child(tmp_path, monkeypatch):
+    RecordingPopen.made = []
+    monkeypatch.setattr(om.subprocess, 'Popen', RecordingPopen)
+
+    def interrupted(job, proc):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(om, '_assign_to_job', interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run_pass(tmp_path)
+    assert len(RecordingPopen.made) == 1 and RecordingPopen.made[0].poll() is not None, \
+        'SUSPENDED CHILD LEFT BEHIND'
+
+
+@windows_only
+def test_exception_after_resume_does_not_hang_on_a_pipe_holding_grandchild(tmp_path, monkeypatch):
+    import threading
+    script, pidfile = tmp_path / 'first.py', tmp_path / 'grandchild.pid'
+    script.write_text(FIRST_INSTRUCTION)
+    real_resume = om._resume_process
+
+    def resume_then_fail(proc):
+        real_resume(proc)
+        time.sleep(1.5)  # the child runs and its grandchild holds the captured pipe
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(om, '_resume_process', resume_then_fail)
+    outcome = {}
+
+    def go():
+        try:
+            om.run_command([sys.executable, str(script), str(pidfile)], str(tmp_path), os.environ.copy(), 60.0, True)
+        except BaseException as error:
+            outcome['error'] = type(error).__name__
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    thread.join(20)
+    try:
+        assert not thread.is_alive(), 'HANG: run_command blocked on a pipe held by a grandchild'
+        assert outcome == {'error': 'KeyboardInterrupt'}
+        assert not pid_alive(int(pidfile.read_text()))
+    finally:
+        if pidfile.exists():
+            subprocess.run(['taskkill', '/F', '/PID', pidfile.read_text()], capture_output=True)
+
+
+@windows_only
+def test_open_process_failure_falls_back_without_a_job(tmp_path, monkeypatch):
+    RecordingPopen.made = []
+    monkeypatch.setattr(om.subprocess, 'Popen', RecordingPopen)
+    monkeypatch.setattr(om._kernel32, 'OpenProcess', lambda *args: 0, raising=False)
+    code, _ = run_pass(tmp_path)
+    assert code == 0 and len(RecordingPopen.made) == 2
+    assert RecordingPopen.made[0].poll() is not None and RecordingPopen.made[0].returncode != 0, \
+        'FIRST CHILD RAN OR IS STILL SUSPENDED'
+    assert RecordingPopen.made[1].returncode == 0
+
+
+@windows_only
+def test_snapshot_failure_kills_the_child_and_raises(tmp_path, monkeypatch):
+    RecordingPopen.made = []
+    monkeypatch.setattr(om.subprocess, 'Popen', RecordingPopen)
+    monkeypatch.setattr(om._kernel32, 'CreateToolhelp32Snapshot', lambda *args: om.INVALID_HANDLE_VALUE,
+                        raising=False)
+    with pytest.raises(OSError):
+        run_pass(tmp_path)
+    assert len(RecordingPopen.made) == 1 and RecordingPopen.made[0].poll() is not None

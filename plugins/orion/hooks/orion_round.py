@@ -9,6 +9,8 @@ fills what only the orchestrator knows:
   orion-round --set-defects <agent-id> N        (a defect found later in an approved stage)
 
 Each option replaces its field: to keep an earlier note, repeat it inside the new --note text.
+An agent has one row per round. The row changed is the agent's last one, or the one holding `--round N` when exactly
+one does (two rows with the same round for one agent are refused).
 The log is found as the hook finds it (CLAUDE_PROJECT_DIR, else the current folder; `rounds_log` in
 .claude/orion.json). Values are checked against fixed sets; an unknown agent id is refused. The file is rewritten
 atomically (temporary file + replace) under the same lock as the hook; every other record stays byte-identical, and
@@ -19,8 +21,6 @@ import argparse
 import os
 import re
 import sys
-import tempfile
-import time
 import unicodedata
 from pathlib import Path
 
@@ -39,8 +39,6 @@ FORMULA_START = ('=', '+', '-', '@', '＝', '＋', '－', '＠', '−')
 NOT_IN_TEXT = {'Cc', 'Cf', 'Zl', 'Zp', 'Cs', 'Co', 'Cn'}
 MUTANTS = re.compile(r'[0-9]{1,6}/[0-9]{1,6}')
 COUNT = re.compile(r'[0-9]{1,6}')
-REPLACE_ATTEMPTS = 40  # with REPLACE_RETRY_S: up to 2 s for a handle held briefly by another process
-REPLACE_RETRY_S = 0.05
 OPEN_ELSEWHERE = 'is open in another program; close the file in Excel or another program and rerun'
 
 # option -> (column, kind)
@@ -109,37 +107,56 @@ def parse(argv: list):
     return agent_id, changes
 
 
-def write_atomic(log: Path, text: str):
-    fd, tmp = tempfile.mkstemp(prefix=log.name + '.', suffix='.tmp', dir=log.parent)
-    try:
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(text.encode('utf-8'))
-            fh.flush()
-            os.fsync(fh.fileno())
-        for attempt in range(REPLACE_ATTEMPTS):
-            try:
-                os.replace(tmp, log)
-                break
-            except PermissionError:  # Windows: a brief handle (stat, realpath, an indexer) blocks the replace
-                if attempt == REPLACE_ATTEMPTS - 1:
-                    raise
-                time.sleep(REPLACE_RETRY_S)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+def target_index(table, agent_id: str, changes: dict, log: Path) -> int:
+    """The row to change: the agent's row of `--round N` when exactly one has that round, else its last row.
 
+    An agent has one row per round (a resumed agent gets a new row after its round was closed). `--round N` on a
+    round that no row holds yet is how the orchestrator closes the newest row, so it falls back to the last row,
+    unless that row already holds another round. Defects found after approval go to the agent's last row with a
+    verdict, even when a later open row exists. Judgment fields on an open row must close it: --round and --verdict.
+    """
+    indexes = table.find_all(agent_id)
+    if not indexes:
+        raise rounds_log.LogError(f'no row with agent id {agent_id!r} in {log}; check the id in the hand-back '
+                                  'notice (the hook writes the row when the agent finishes)')
 
-def updated_record(table, index: int, changes: dict) -> str:
-    """The record at index with changes applied; cells beyond the header and a missing final newline are kept."""
-    record = table.records[index]
-    cells = rounds_log.parse_record(record)
-    row = dict(zip(table.fields, cells + [''] * (len(table.fields) - len(cells))))
-    row.update(changes)
-    newline = '\r\n' if record.endswith('\r\n') else ('\n' if record.endswith('\n') else '')
-    extra = cells[len(table.fields):]
-    new = rounds_log.encode_row(table.fields + [f'_{i}' for i in range(len(extra))],
-                                {**row, **{f'_{i}': v for i, v in enumerate(extra)}}, newline or '\n')
-    return new if newline else new[:-1]
+    def cell(i: int, name: str) -> str:
+        cells = rounds_log.parse_record(table.records[i])
+        return cells[table.fields.index(name)].strip() if name in table.fields and table.fields.index(name) < len(cells) else ''
+
+    round_value = changes.get('round')
+    if round_value is not None and 'round' in table.fields:
+        same = [i for i in indexes if cell(i, 'round') == round_value]
+        if len(same) > 1:
+            raise rounds_log.LogError(f'agent {agent_id!r} has {len(same)} rows with round {round_value} in {log}; '
+                                      'delete the duplicate row by hand, then rerun')
+        if same:
+            return same[0]
+        held = cell(indexes[-1], 'round')
+        if held:
+            raise rounds_log.LogError(
+                f'the last row of agent {agent_id!r} in {log} already holds round {held}, not {round_value}, so '
+                f'nothing was written; the next run of the agent starts a new row: rerun once it has finished, or '
+                f'use --round {held} to change that row; if the round label itself is wrong, fix that cell by hand '
+                'in the CSV')
+    last = indexes[-1]
+    if 'defects_after_approval' in changes and set(changes) <= {'defects_after_approval', 'note'}:
+        judged = [i for i in indexes if cell(i, 'verdict')]
+        if judged:
+            return judged[-1]
+        if not rounds_log.is_closed({c: cell(last, c) for c in rounds_log.JUDGMENT_COLUMNS if c in table.fields}):
+            raise rounds_log.LogError(
+                f'agent {agent_id!r} has no row with a verdict in {log}, so there is no round to record '
+                'defects against; nothing was written. Set the verdict of that round first (orion-round '
+                f'{agent_id} --round N --verdict ...), then rerun')
+    judgment = set(changes) & set(rounds_log.JUDGMENT_COLUMNS)
+    open_row = not rounds_log.is_closed({c: cell(last, c) for c in rounds_log.JUDGMENT_COLUMNS if c in table.fields})
+    if judgment and open_row and not {'round', 'verdict'} <= set(changes):
+        raise rounds_log.LogError(
+            f'the last row of agent {agent_id!r} in {log} is still open (no judgment field set), and the next run of '
+            'the agent would merge into it; nothing was written. Close it in one command with --round and --verdict '
+            f'together, for example: orion-round {agent_id} --round 1 --verdict approved')
+    return last
 
 
 def update(project_dir: Path, agent_id: str, changes: dict) -> Path:
@@ -153,18 +170,15 @@ def update(project_dir: Path, agent_id: str, changes: dict) -> Path:
             missing = [c for c in changes if c not in table.fields]
             if missing:
                 raise rounds_log.LogError(f'the log header has no column {", ".join(missing)}; add it to the header')
-            index = table.find(agent_id)
-            if index is None:
-                raise rounds_log.LogError(f'no row with agent id {agent_id!r} in {log}; check the id in the hand-back '
-                                          'notice (the hook writes the row when the agent finishes)')
+            index = target_index(table, agent_id, changes, log)
             before = list(table.records)
-            table.records[index] = updated_record(table, index, changes)
+            table.records[index] = rounds_log.updated_record(table, index, changes)
             text = table.text()
             after = rounds_log.split_records(text)
             if len(after) != len(before) or any(a != b for i, (a, b) in enumerate(zip(after, before)) if i != index):
                 raise rounds_log.LogError(f'the update would change how the other rows of {log.name} are read, so '
                                           'nothing was written; check the quotes in the rows near that agent id')
-            write_atomic(log, text)
+            rounds_log.write_atomic(log, text)
     except PermissionError:
         raise rounds_log.LogError(f'{log} {OPEN_ELSEWHERE}') from None
     return log

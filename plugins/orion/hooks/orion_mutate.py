@@ -553,6 +553,15 @@ if os.name == 'nt':
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     PROCESS_SET_QUOTA_AND_TERMINATE = 0x0100 | 0x0001
+    CREATE_SUSPENDED = 0x00000004
+    TH32CS_SNAPTHREAD = 0x00000004
+    THREAD_SUSPEND_RESUME = 0x0002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _ThreadEntry(ctypes.Structure):
+        _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ThreadID', wintypes.DWORD),
+                    ('th32OwnerProcessID', wintypes.DWORD), ('tpBasePri', wintypes.LONG),
+                    ('tpDeltaPri', wintypes.LONG), ('dwFlags', wintypes.DWORD)]
 
     class _BasicLimits(ctypes.Structure):
         _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
@@ -575,30 +584,97 @@ if os.name == 'nt':
     _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _kernel32.Thread32First.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    _kernel32.Thread32Next.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    _kernel32.OpenThread.restype = wintypes.HANDLE
+    _kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.ResumeThread.restype = wintypes.DWORD
+    _kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
 
 
-def open_job(proc):
-    """Windows: put the process in a Job Object that kills every member when it is terminated or closed. A
-    grandchild whose parent already exited is still a member, which `taskkill /T` (it walks parent links) misses.
-    Return the job handle, or None (POSIX, or the process could not be assigned: the caller falls back)."""
-    if os.name != 'nt':
-        return None
-    job = _kernel32.CreateJobObjectW(None, None)
-    if not job:
-        return None
+def _assign_to_job(job, proc):
+    """Windows: set KILL_ON_JOB_CLOSE on the job and put the (suspended) process in it. True on success."""
     limits = _ExtendedLimits()
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     process = _kernel32.OpenProcess(PROCESS_SET_QUOTA_AND_TERMINATE, False, proc.pid)
-    assigned = False
-    if process:
-        assigned = bool(_kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                                                          ctypes.byref(limits), ctypes.sizeof(limits))
-                        and _kernel32.AssignProcessToJobObject(job, process))
+    if not process:
+        return False
+    try:
+        return bool(_kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                                                      ctypes.byref(limits), ctypes.sizeof(limits))
+                    and _kernel32.AssignProcessToJobObject(job, process))
+    finally:
         _kernel32.CloseHandle(process)
-    if not assigned:
-        _kernel32.CloseHandle(job)
-        return None
-    return job
+
+
+def _resume_process(proc):
+    """Windows: resume the primary thread of a process created with CREATE_SUSPENDED. subprocess closes the thread
+    handle, so the thread is found through a toolhelp snapshot (the process is suspended: it has exactly one
+    thread). Raises OSError if no thread could be resumed."""
+    snapshot = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    if snapshot is None or snapshot == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    resumed = False
+    try:
+        entry = _ThreadEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        more = _kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == proc.pid:
+                thread = _kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                if thread:
+                    try:
+                        resumed = _kernel32.ResumeThread(thread) != 0xFFFFFFFF or resumed
+                    finally:
+                        _kernel32.CloseHandle(thread)
+                if resumed:
+                    break  # a suspended process has exactly one thread: stop scanning the whole system
+            more = _kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        _kernel32.CloseHandle(snapshot)
+    if not resumed:
+        raise OSError(f'could not resume the suspended process {proc.pid}')
+
+
+def _kill_suspended(proc, job):
+    """Kill a child that must not run: close the job first (kills every member, so a grandchild holding the output
+    pipe cannot block communicate()), then the process itself (it may not be in the job yet)."""
+    _kernel32.CloseHandle(job)
+    proc.kill()  # TerminateProcess works on a suspended process
+    proc.communicate()
+
+
+def spawn(command, kwargs):
+    """Start the command and return (process, job). On Windows the child is created suspended, put in a Job Object
+    that kills every member when it is terminated or closed, and only then resumed: it runs no instruction (so it
+    cannot spawn a grandchild) before it is a member. A grandchild whose parent already exited is still a member,
+    which `taskkill /T` (it walks parent links) misses. Microsoft docs: CreateProcess (CREATE_SUSPENDED),
+    AssignProcessToJobObject (children inherit the job), CreateToolhelp32Snapshot / ResumeThread.
+    If the job cannot be created or the process cannot be assigned, the suspended child is killed (never left
+    suspended) and the command is started again without a job, so kill_tree falls back to `taskkill /T`.
+    If anything fails or is interrupted after the child exists (resume, Ctrl-C), the child is killed, the job is
+    closed and the error is raised. POSIX: plain Popen, job is None."""
+    if os.name != 'nt':
+        return subprocess.Popen(command, **kwargs), None
+    job = _kernel32.CreateJobObjectW(None, None)
+    if job:
+        try:
+            proc = subprocess.Popen(command, **{**kwargs, 'creationflags': kwargs.get('creationflags', 0)
+                                                | CREATE_SUSPENDED})
+        except BaseException:
+            _kernel32.CloseHandle(job)  # no child to clean up
+            raise
+        try:
+            if _assign_to_job(job, proc):
+                _resume_process(proc)
+                return proc, job
+        except BaseException:
+            _kill_suspended(proc, job)
+            raise
+        _kill_suspended(proc, job)  # not assigned: fall back below
+    return subprocess.Popen(command, **kwargs), None
 
 
 def close_job(job):
@@ -629,8 +705,7 @@ def run_command(command, cwd, env, timeout, capture, stop=None):
               'stderr': subprocess.STDOUT if capture else subprocess.DEVNULL}
     if os.name != 'nt':
         kwargs['start_new_session'] = True
-    proc = subprocess.Popen(command, **kwargs)
-    job = open_job(proc)
+    proc, job = spawn(command, kwargs)
     deadline = time.monotonic() + timeout
     try:
         while True:

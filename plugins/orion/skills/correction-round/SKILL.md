@@ -30,11 +30,12 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
 - Before sending the corrections, runs `snapshot <stage>-r<N>`, which saves the code as delivered by round N.
 - Gives the worker and the reviewer the ref, the commit id of the snapshot and the digest of the seal.
 - If there is no snapshot, the red of that round is **"not verifiable"** and it is said so. It is not reconstructed or invented.
+- Sends the round to the same worker, unless that worker's context is above ~250k tokens: then to a **fresh** worker, with the snapshot ref, the findings, the sealed scripts and the stage state file (skill `orion:orchestrate-stages`, step 4).
 
 **Reviewer**, when closing each review:
 - Saves that round's scripts in its own subfolder, `<attacks>/<stage>-r<N>/`.
 - Seals it with `seal` and gives the digest.
-- For a new version it uses `seal --reason "..." --accept <archivo>`, once for each changed or missing file it reviewed. Without `--accept`, `seal` refuses to cover up changes made by others.
+- For a new version it uses `seal --reason "..." --accept <file>`, once for each changed or missing file it reviewed. Without `--accept`, `seal` refuses to cover up changes made by others.
 
 **Worker:**
 1. **Never runs `snapshot` or `seal`.** If no snapshot was given, its red is "not verifiable".
@@ -54,7 +55,7 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
 |---|---|---|---|
 
 **Reviewer**, in the re-review:
-1. Runs `verify <subcarpeta> --digest <digest>`. Without a digest it does not verify: it gives UNANCHORED.
+1. Runs `verify <subfolder> --digest <digest>`. Without a digest it does not verify: it gives UNANCHORED.
 2. For each blocking or major finding, runs `red-green` itself and compares the base commit with the one the orchestrator passed.
 3. Reads each new test: it has to go through the real path and not just confirm that something new exists.
 4. Runs `assert-diff` and compares with the declared table.

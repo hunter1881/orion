@@ -12,6 +12,11 @@
             "type": "command",
             "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_reminder.py\"",
             "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/background_check.py\"",
+            "timeout": 10
           }
         ]
       }
@@ -47,7 +52,28 @@
         ]
       },
       {
+        "matcher": "Agent|Task|SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_log.py\"",
+            "timeout": 30
+          }
+        ]
+      },
+      {
         "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/background_check.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
         "hooks": [
           {
             "type": "command",
@@ -64,6 +90,11 @@
             "type": "command",
             "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_log.py\"",
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/background_check.py\"",
+            "timeout": 10
           }
         ]
       }
