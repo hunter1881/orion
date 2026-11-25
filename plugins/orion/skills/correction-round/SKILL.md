@@ -44,7 +44,7 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
    - `--expect` is the message, value or detail that **only this defect** produces, for example `"STALE ENTRY KEPT"` or `"-1 != 5"`.
    - The tool rejects a generic pattern (`AssertionError`, `Error`, `FAILED`…).
    - If the pattern appears only in the code that the traceback prints, the result is "AMBIGUOUS REASON".
-4. Runs the tests of the touched area and, at the end, the full suite once.
+4. Runs the tests of the touched area; the orchestrator runs the full suite once after the round (skill `orion:risk-levels`, Which tests to run).
 5. Runs `assert-diff --base <round>` and declares each line that comes out.
 6. Delivers these two tables:
 

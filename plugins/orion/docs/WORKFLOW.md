@@ -14,8 +14,8 @@ flowchart TD
     R -.-> H[High only: the person is told<br/>before launching, with the trigger]
     H -.-> P
     P --> W[Worker subagent per task<br/>orion:software-engineer<br/>split gate: brief needs a Task line]
-    W --> WT[Worker: tests first, builds,<br/>mutants at Medium, full suite once,<br/>short report with numbers]
-    WT --> O1[Orchestrator checks one key number itself]
+    W --> WT[Worker: tests first, builds,<br/>mutants at Medium, area tests only,<br/>short report with numbers]
+    WT --> O1[Orchestrator checks one key number itself<br/>and runs the full fast suite once per batch]
     O1 --> RV[Independent reviewer<br/>orion:architecture-reviewer<br/>Sonnet at Medium, Opus at High<br/>read-only: write gate]
     RV --> V{Verdict}
     V -- Approved --> A[Stage approved]

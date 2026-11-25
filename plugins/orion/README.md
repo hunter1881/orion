@@ -78,3 +78,4 @@ Both read `ROUNDS.csv` or `docs/ROUNDS.csv` (the hook creates `ROUNDS.csv` when 
 ```
 - `rounds_log` sets another log location: a relative `.csv` path inside the project.
 - `rounds_tracked_agents` adds subagent types to watch, besides the worker and the reviewer.
+- `never_skip_tests` (a list of test paths or markers, read by the orchestrator, not by a hook) names the test sets that always run in the orchestrator's full run and that every brief names (skill `orion:risk-levels`, Which tests to run).

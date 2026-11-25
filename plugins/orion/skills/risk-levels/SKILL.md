@@ -27,11 +27,14 @@ Decision (2026-11-13), after the multi-agent audit of 11/12 (topic D): a trivial
 
 ## Which tests to run (decision 2026-11-16)
 After two ~50-minute full-suite runs for a change that only touched markdown and hooks, the user asked: run only what is needed, so work does not take so long.
-- Run in full the tests of the area the change touches (for example `tests/hooks` for a hook), plus red-green and mutants at high level.
-- Slow tests (`-m slow`, `serial`: they render video frames in Chrome) run only if the change touches code those tests exercise (render, video, motion, finish, sound, recorder, goldens).
-- The whole suite runs at most once per stage, by the worker, and only if product code (`software/src`, `herramientas/`) changed. Changes limited to `.claude/`, docs or hooks do not need it.
+- **Worker, per task (decision 2026-11-25):** runs its new tests and the tests of the area the change touches (for example `tests/hooks` for a hook), stops at the first failure (`pytest -x`, `--lf` on re-runs), plus red-green and mutants at the level that asks for them. It never runs the full suite, slow tiers or long scans; its report gives the exact command and its duration.
+- **Orchestrator, per batch:** runs the project's full fast suite **once per batch of approved tasks**, at integration (before the commit or merge), not after each task. A single-task stage is a batch of one. Changes limited to configuration, docs or hooks need only their area's tests.
+- **Never-skip sets:** the project names the test sets that protect what must never break (for example evidence or security guards) in its rules or as `never_skip_tests` in `.claude/orion.json`. The orchestrator's full run always includes them, and every brief names them so a worker whose change can reach them runs them too.
+- **Slow tiers** (tests the project marks slow or serial: renders, browsers, long scans) run in the orchestrator's integration run only when the batch touches code they exercise; otherwise in a periodic full run outside agent working time.
+- **One heavy run at a time on a machine:** full suites, slow tiers, renders and long scans are started only by the orchestrator, one after another, never while another heavy run is going. Parallel runs share the CPU (`pytest -n auto` already takes every core) and slow each other down.
 - The assignment states which test sets will run and why; the reviewer may add a set if it shows the change can reach it.
-- Who runs the slow suite, and how to wait for long runs: skill `orion:agent-efficiency`.
+- **Why (2026-11-25):** workers on ~15-minute tasks ran 10-75 minute test sets while the orchestrator ran the ~31-minute full suite at the same time on the same machine. Large projects split testing the same way: a small subset per change, the full run at integration (Google presubmit/postsubmit; Fowler's deployment pipeline). Automatic impact selection (for example pytest-testmon) is not the gate: it does not track data files or external tools.
+- How to wait for long runs: skill `orion:agent-efficiency`.
 
 ## Real use before merge (decision 2026-11-21; applies at every level)
 1. **A change to what a product shows or sounds** (video, UI, report, audio) is not merged until the orchestrator has produced the **full real output** (not samples or segments), reviewed it whole (dense strip or full pass), and the **user has seen it and agreed**. The project names which outputs count.
