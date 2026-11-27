@@ -27,6 +27,8 @@ description: "Mandatory research step before building a new feature, rule or des
 ## Curated sources (defaults)
 Note: a wildcard rule such as `*.example.com` does not cover `example.com` itself; list both when writing permission rules.
 
+**The list lives in `domains.txt` next to this file (one source of truth; the plugin hook `research_source_gate.py` reads it).** The table below shows the same hosts by area, with notes; a test keeps the two equal, so change both together. A subdomain of a listed host counts as listed.
+
 | Area | Domains |
 |---|---|
 | Software docs (official) | learn.microsoft.com, docs.python.org, peps.python.org, nodejs.org, typescriptlang.org, react.dev, angular.dev, vuejs.org, vite.dev, vitest.dev, playwright.dev, developer.mozilla.org, docs.github.com, code.claude.com, platform.claude.com, docs.anthropic.com |
@@ -45,4 +47,4 @@ Note: a wildcard rule such as `*.example.com` does not cover `example.com` itsel
 - The orchestrator delegates a research question to the `orion:researcher` agent: it has only context7, web fetch and search, read tools and write access for its note (no shell, so no `curl`), preloads this skill, and returns a "Domains needed" list instead of fetching unlisted sites, because a subagent cannot ask the user. The orchestrator asks the user about those domains.
 
 ## Enforcement (honest limit)
-Today this rule is followed by the agents, not enforced by a tool. Claude Code fetches some documentation domains without asking, auto mode skips prompts, and `curl` in a shell bypasses web-fetch rules. A project that wants hard enforcement adds permission rules to its `.claude/settings.json` (`WebFetch(domain:<host>)` in `allow` for the list; the default prompt covers the rest outside auto mode). A plugin hook that asks before unlisted domains is a planned option.
+The plugin hook `research_source_gate.py` (PreToolUse on `WebFetch`) makes Claude Code ask the user, with the host named in the reason, before it fetches a host that is not in `domains.txt` or in `research_domains` of `.claude/orion.json`. Listed hosts pass untouched. Limits: the hook only asks, so the user decides; `WebSearch` is not gated (its `allowed_domains` is only an optional result filter); auto mode and `-p` runs have no one to answer the prompt (a `-p` run denies the call and the reason goes back to the agent); `curl` in a shell bypasses web-fetch hooks and rules. A project that wants more adds permission rules to its `.claude/settings.json`.

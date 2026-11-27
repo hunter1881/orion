@@ -35,6 +35,17 @@
         ]
       },
       {
+        "matcher": "WebFetch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd research_source_gate.py; exit $LASTEXITCODE",
+            "timeout": 10,
+            "onFailure": "continue"
+          }
+        ]
+      },
+      {
         "matcher": "Write|Edit|MultiEdit|NotebookEdit",
         "hooks": [
           {
