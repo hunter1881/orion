@@ -1012,10 +1012,12 @@ def test_every_job_has_its_own_copy_and_jobs_never_exceed_the_mutants(tmp_path, 
     assert len(created) == 1
 
 
-def test_default_jobs_is_cpu_count_minus_one_and_setting_overrides_it(tmp_path, monkeypatch):
+def test_default_jobs_is_half_the_cpus_and_setting_overrides_it(tmp_path, monkeypatch):
     repo = make_many_repo(tmp_path, 4)  # 8 mutants
-    monkeypatch.setattr(om.os, 'cpu_count', lambda: 3)
+    monkeypatch.setattr(om.os, 'cpu_count', lambda: 4)
     assert len(run_inproc(repo, monkeypatch, tmp_path)[1]) == 2
+    monkeypatch.setattr(om.os, 'cpu_count', lambda: 3)
+    assert len(run_inproc(repo, monkeypatch, tmp_path)[1]) == 1
     monkeypatch.setattr(om.os, 'cpu_count', lambda: 1)
     assert len(run_inproc(repo, monkeypatch, tmp_path)[1]) == 1  # at least one job
     monkeypatch.setattr(om.os, 'cpu_count', lambda: None)
