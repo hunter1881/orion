@@ -1,6 +1,6 @@
 ---
 name: risk-levels
-description: "Risk level of a code change (High, Medium, Low) and the review and tests each level requires. Use before planning, briefing or committing any change to product code, and whenever deciding whether a reviewer, mutants or red-green are needed."
+description: "Risk level of a code change (High, Medium, Low) and the review and tests each level requires. Use before planning or briefing any change to product code, and whenever deciding whether a reviewer, mutants or red-green are needed."
 ---
 
 # Risk levels of a change
@@ -10,7 +10,7 @@ Decision (2026-11-13), after the multi-agent audit of 11/12 (topic D): a trivial
 | Level | Triggered if the change touches… | Review | Tests |
 |---|---|---|---|
 | **High** | Real, hard-to-recover stakes: changed logic that deletes, moves or protects **existing** data or evidence; secrets or authentication; persistence that **writes, migrates or deletes existing data**, caches and their keys, and concurrency, **even in new code** (their bugs are silent and pass normal tests; decision 2026-11-21). Code that only reads stored data, or creates and seeds its own new database, is Medium (benchmark 2026-11-22: a read-only API classed High cost more and came out less clean); spending money; anything that is published | Skill `orion:threat-analysis`, full reviewer (about 20 min of attack) who also runs the mutants | Mandatory red-green, the touched area's tests in full, and only the parts of the suite the change can affect (see "Which tests to run") |
-| **Medium** | Any other change to product behavior, including **new code with no users yet** that handles files, paths or external input, unless it adds a cache or concurrency (its safety requirements stay as exit criteria and are tested) | Reviewer focused on what changed (about 10 min of attack); the worker runs the mutants | Red-green on the bugs, tests of the area, and the suite once |
+| **Medium** | Any other change to product behavior, including **new code with no users yet** that handles files, paths or external input, unless it adds a cache or concurrency (its safety requirements stay as exit criteria and are tested) | Reviewer focused on what changed (about 10 min of attack); the worker runs the mutants | Red-green on the bugs, tests of the area; the orchestrator runs the full suite once per batch |
 | **Low** | Documentation, comments, names with no behavior change, or only new tests | Only the orchestrator: reads the diff and runs lint and tests of the area. No reviewer | Lint and tests of the area |
 
 ## Rules
@@ -50,6 +50,6 @@ After two ~50-minute full-suite runs for a change that only touched markdown and
 
 ## Small changes go direct (decision 2026-11-16)
 The user said the process costs too much time: a rename of mostly markdown took ~2 hours (two Opus agents per round, two rounds, two full-suite runs).
-- Renames, docs, configuration, pointers and changes of a few lines that do not alter the logic that deletes, moves or protects data: the orchestrator does them directly, runs the area's tests and shows the result. No worker, no reviewer, no mutants. Touching a protective hook's file name or path does not by itself make the change High.
-- The full worker + independent reviewer + mutants process is for High as defined in the table: changed logic that deletes, moves or protects existing data or evidence, secrets, spending, publishing (new code with no users yet is Medium).
+- Renames, docs, configuration and pointers, with no change to product behavior: the orchestrator does them directly, runs the area's tests and shows the result. No worker, no reviewer, no mutants. A behavior change, however small, follows the table above (Medium at least). Touching a protective hook's file name or path does not by itself make the change High.
+- The worker + independent reviewer process is for Medium and High as defined in the table (mutants: by the worker at Medium, by the reviewer at High); its heaviest form is for High: changed logic that deletes, moves or protects existing data or evidence, secrets, spending, publishing (new code with no users yet is Medium).
 - Codex files (`.codex/`, `.agents/`, `AGENTS.md`) are a fallback for when the user runs out of tokens: keep pointers working, do not spend review time on them.

@@ -1,6 +1,6 @@
 ---
 name: researcher
-description: Answers a bounded research question for the orchestrator (an established method, a library's current API, a standard, prior art) and writes a References note with sources and dates, following skill orion:research. Use when the orchestrator needs the step 0b research of a stage or a source for a decision; not for building, reviewing or testing.
+description: Answers a bounded research question for the orchestrator (an established method, a library's current API, a standard, prior art) and writes a References note with sources and dates, following skill orion:research. Run only when the orchestrator delegates a named research question (the step 0b research of a stage, or a source for a decision); never proactively, and not for building, reviewing or testing.
 tools: Read, Glob, Grep, WebFetch, WebSearch, mcp__context7__resolve-library-id, mcp__context7__query-docs, Write
 model: sonnet
 color: cyan

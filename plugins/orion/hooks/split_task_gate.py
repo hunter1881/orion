@@ -1,7 +1,7 @@
 """PreToolUse gate: a worker assignment must say how the work was split.
 
 Why (decision 2026-11-20): the written rule "split big stages into ~15-minute tasks, each a fresh agent"
-(skill `orchestrate-stages`, Task size) was skipped when briefing the faster-render round 2 worker; that one big task
+(skill `orchestrate-stages`, Task size) was skipped when briefing one round-2 worker; that one big task
 grew to a 216k-token context and cost about US$5.7. A written rule is context, not a lock, so this hook makes the
 decision explicit before the launch.
 

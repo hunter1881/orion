@@ -15,7 +15,7 @@ description: "Method for an independent QA pass on a built and reviewed stage: o
 - **What to test** (the stage, the feature, the URL paths).
 - **Oracle:** the plan's acceptance criteria (`AC-1`...) and its data-and-limits table (skill `orion:clarify-plan`). No plan: say so. Checks then use consistency oracles (FEW HICCUPPS in [heuristics.md](heuristics.md)), standards (WCAG, HTTP semantics) and the universal oracles: a crash, unhandled error, 5xx, console exception, data loss or silent truncation, a security leak, an accessibility failure. These are defects with or without a plan. Only when the intended behaviour itself is unknown (which limit, which message, which rule) is the check a question.
 - **Allowed origins:** the exact test origins (scheme, host, port) and the start command if any. **Test environment only.**
-- **Charter from the orchestrator:** ranked risks, exploratory charters and the field matrix limit columns. If missing, the agent builds them and marks them "built by the agent, to triage".
+- **Charter from the orchestrator** (the default, decision 2026-11-27): written with the fixed template [charter-template.md](charter-template.md) from the plan or the spec: oracles with computed expected values, ranked risks, the field contract matrix and timed exploratory charters. If missing, the agent builds one with the same template and marks it "built by the agent, to triage".
 - **Credentials:** a Playwright storage-state file path. Load it with `browser_set_storage_state` before smoke and again before each reproduce attempt; never open or print its contents. Never a password in chat, in the report or in the evidence.
 - **Risk level** (skill `orion:risk-levels`) and a **time box**.
 

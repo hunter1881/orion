@@ -1,6 +1,6 @@
 ---
 name: multi-agent-orchestration
-description: "Roles, locks and commit rules for work with subagents (orchestrator, workers, independent reviewer). Use when deciding whether to delegate, and before any commit of product code."
+description: "Roles and locks for work with subagents (orchestrator, workers, independent reviewer) and the cost table. Use when deciding whether to delegate, and when closing a code task."
 ---
 
 # How to work with subagents (orchestration with locks)

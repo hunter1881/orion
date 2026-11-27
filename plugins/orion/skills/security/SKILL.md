@@ -16,7 +16,7 @@ Reference: https://owasp.org/www-project-application-security-verification-stand
 | Personal data, login, payments, or health data | **L2** |
 | Critical data or high-value target | L3 in the affected chapters |
 
-Health data (for example the clinical project) is L2 at minimum.
+Health data is L2 at minimum.
 
 Chapters to cover: V1 encoding and sanitization, V2 validation and business logic, V3 web frontend (security headers, CSP), V4 APIs, V5 file handling, V6 authentication, V7 sessions, V8 authorization, V9/V10 tokens and OAuth/OIDC, V11 cryptography, V12 secure communication (TLS always), V13 configuration, V14 data protection, V15 secure coding and dependencies, V16 security logging and error handling, V17 WebRTC (only if real-time audio/video).
 

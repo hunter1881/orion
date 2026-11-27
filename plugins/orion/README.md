@@ -4,21 +4,21 @@ A Claude Code plugin that packages a risk-based multi-agent development process:
 - risk levels that decide how much review a change gets;
 - a worker and an independent reviewer;
 - correction-round locks (snapshot, red-green, sealed attacks, test-change control);
-- gates for task splitting and for reviewed commits;
+- a task-splitting gate and a write gate for read-only agents;
 - process monitoring.
 
 It replaces about 8k tokens of always-loaded global rules with about 1.8k tokens: skill descriptions plus a short session-start text. The detail loads only when used.
 
 ## Contents
-- `skills/` holds 13 skills. The process rules (risk-levels, subagent-models, agent-efficiency, multi-agent-orchestration, software-quality, simplicity, security, accessibility) became skills, alongside orchestrate-stages, correction-round, threat-analysis, agent-cost-audit and process-monitor.
-- `agents/` holds the `software-engineer` worker and the `architecture-reviewer` reviewer.
+- `skills/` holds 16 skills: risk-levels, subagent-models, agent-efficiency, multi-agent-orchestration, software-quality, simplicity, security, accessibility, orchestrate-stages, correction-round, threat-analysis, agent-cost-audit, process-monitor, research, clarify-plan and qa.
+- `agents/` holds 4 agents: the `software-engineer` worker, the `architecture-reviewer` reviewer, the `researcher` and the `qa-engineer` (the last two run only when asked).
 - `hooks/` holds these hooks:
   - session start (the core facts);
   - split gate;
-  - commit review gate;
   - reviewer write gate;
   - usage log;
-  - subagent stop report.
+  - rounds log and its reminder;
+  - background-task check.
 
   Their tests are in `hooks/tests/`.
 - `docs/WORKFLOW.md` shows the flow end to end, with diagrams.
