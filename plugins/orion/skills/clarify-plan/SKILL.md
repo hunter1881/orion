@@ -7,6 +7,9 @@ description: "Turn a user's idea, brainstorm or request into a clear, definitive
 
 The orchestrator runs this skill **in the main conversation**: subagents cannot ask the user questions (Claude Code removes the question tool from them), so the interview never goes to an agent. The output is a plan the worker, the reviewer and the QA agent all use.
 
+## With Claude Code plan mode
+Plan mode (Shift+Tab) keeps the session read-only until the plan is approved; this skill decides what the plan must contain. Use both: in plan mode, run this flow, and present the final plan for approval in the template's format; after approval, save it under `## Plan` in the stage notes before building.
+
 ## Flow
 1. **Classify** the work: feature, bug or research. A mix is split into one plan per item.
 2. **Read first.** Code, stage notes, docs and earlier decisions answer many questions; never ask the user what the project already says.
