@@ -200,6 +200,15 @@ def test_unsupported_language_is_said_clearly(tmp_path):
     assert summary(done.stdout)['mutants'] == '0'
 
 
+def test_language_without_an_engine_is_said_clearly(tmp_path):
+    repo = make_repo(tmp_path)
+    (repo / 'app.go').write_text('package main\n')
+    done = mutate(repo, tmp_path)
+    assert done.returncode == 0
+    assert 'language not supported' in done.stdout and '.go' in done.stdout
+    assert summary(done.stdout)['mutants'] == '0'
+
+
 def test_project_is_byte_identical_and_no_temp_left(tmp_path):
     repo = make_repo(tmp_path, test=WEAK_TEST)
     (repo / 'calc.py').write_text(MODULE_V1.replace('value < low', 'value <= low'))

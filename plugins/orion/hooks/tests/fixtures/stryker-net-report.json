@@ -1,0 +1,131 @@
+{
+ "schemaVersion": "2",
+ "thresholds": {
+  "high": 80,
+  "low": 60
+ },
+ "files": {
+  "C:\\work\\copy\\Lib\\Calc.cs": {
+   "language": "cs",
+   "source": "namespace Lib;\n\npublic static class Calc\n{\n    public static int Add(int a, int b) => a + b;\n\n    public static bool IsBig(int a)\n    {\n        return a > 10 && a < 1000;\n    }\n}\n",
+   "mutants": [
+    {
+     "id": "0",
+     "mutatorName": "Arithmetic mutation",
+     "replacement": "a - b",
+     "location": {
+      "start": {
+       "line": 5,
+       "column": 44
+      },
+      "end": {
+       "line": 5,
+       "column": 49
+      }
+     },
+     "status": "Ignored",
+     "statusReason": "Removed by mutate filter"
+    },
+    {
+     "id": "1",
+     "mutatorName": "Block removal mutation",
+     "replacement": "{}",
+     "location": {
+      "start": {
+       "line": 8,
+       "column": 5
+      },
+      "end": {
+       "line": 10,
+       "column": 6
+      }
+     },
+     "status": "Ignored",
+     "statusReason": "Removed by mutate filter"
+    },
+    {
+     "id": "2",
+     "mutatorName": "Logical mutation",
+     "replacement": "a > 10 || a < 1000",
+     "location": {
+      "start": {
+       "line": 9,
+       "column": 16
+      },
+      "end": {
+       "line": 9,
+       "column": 34
+      }
+     },
+     "status": "Killed"
+    },
+    {
+     "id": "3",
+     "mutatorName": "Equality mutation",
+     "replacement": "a < 10",
+     "location": {
+      "start": {
+       "line": 9,
+       "column": 16
+      },
+      "end": {
+       "line": 9,
+       "column": 22
+      }
+     },
+     "status": "Killed"
+    },
+    {
+     "id": "4",
+     "mutatorName": "Equality mutation",
+     "replacement": "a >= 10",
+     "location": {
+      "start": {
+       "line": 9,
+       "column": 16
+      },
+      "end": {
+       "line": 9,
+       "column": 22
+      }
+     },
+     "status": "Survived"
+    },
+    {
+     "id": "5",
+     "mutatorName": "Equality mutation",
+     "replacement": "a > 1000",
+     "location": {
+      "start": {
+       "line": 9,
+       "column": 26
+      },
+      "end": {
+       "line": 9,
+       "column": 34
+      }
+     },
+     "status": "NoCoverage",
+     "statusReason": "Not covered by any test."
+    },
+    {
+     "id": "6",
+     "mutatorName": "Equality mutation",
+     "replacement": "a <= 1000",
+     "location": {
+      "start": {
+       "line": 9,
+       "column": 26
+      },
+      "end": {
+       "line": 9,
+       "column": 34
+      }
+     },
+     "status": "NoCoverage",
+     "statusReason": "Not covered by any test."
+    }
+   ]
+  }
+ }
+}
