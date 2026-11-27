@@ -32,7 +32,9 @@ Note: a wildcard rule such as `*.example.com` does not cover `example.com` itsel
 | Software docs (official) | learn.microsoft.com, docs.python.org, peps.python.org, nodejs.org, typescriptlang.org, react.dev, angular.dev, vuejs.org, vite.dev, vitest.dev, playwright.dev, developer.mozilla.org, docs.github.com, code.claude.com, platform.claude.com, docs.anthropic.com |
 | Packages and repositories | nuget.org, npmjs.com, pypi.org, github.com (official organisations' repositories, releases and advisories only) |
 | Standards | w3.org, whatwg.org, ietf.org, datatracker.ietf.org, rfc-editor.org, owasp.org, nist.gov, csrc.nist.gov, iso.org (summaries only), istqb.org, ecma-international.org, unicode.org |
+| Test and build tools (official) | docs.pytest.org, stryker-mutator.io, docs.gradle.org, bazel.build |
 | Engineering practice (named authors) | martinfowler.com, satisfice.com, developsense.com, testobsessed.com, sre.google, testing.googleblog.com |
+| Agile and requirements | scrumguides.org, cucumber.io, xp123.com, docs.bmad-method.org, iso25000.com (free ISO 25010 summary), lean.org |
 | Research | arxiv.org (preprints), dl.acm.org, ieeexplore.ieee.org |
 | Security advisories | nvd.nist.gov, cve.org |
 

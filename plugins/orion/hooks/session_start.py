@@ -13,6 +13,7 @@ CORE = """The orion plugin is active in this project. Its process for product co
 - Fixes of blocking or major findings follow skill orion:correction-round (snapshot, red-green, sealed attacks).
 - Model per role: skill orion:subagent-models. Waiting, reading and unattended runs: skill orion:agent-efficiency.
 - Code or data that touches files, paths or external input starts with a threat table (skill orion:threat-analysis).
+- Medium or High work starts with a plan agreed with the user (skill orion:clarify-plan, asked in the main conversation).
 - A new feature, rule or design at Medium or High starts with a References note before code (skill orion:research: context7 only for library docs, the web only from its curated list).
 - UI, documents and video follow skill orion:accessibility; apps and APIs follow skill orion:security; reviews follow skill orion:software-quality and orion:simplicity.
 - A hook enforces task splitting: a software-engineer launch needs a "Task: N of M" or "Task: single, reason: ..." line."""

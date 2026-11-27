@@ -27,7 +27,7 @@ The subagent does not see the conversation, so the assignment carries everything
 **If the task deletes, moves or protects data, or receives paths**, the first assignment asks to follow the skill `orion:threat-analysis` and deliver its table. At High the reviewer attacks all the rows in the first pass; at Medium it attacks only the rows the worker's tests do not cover. Lesson of 2026-11-12: without that, a phase went back and forth 6 times, one finding of the same family per round.
 
 ## 2. Cycle of each stage
-1. **Assignment.**
+1. **Assignment.** For Medium or High work, first clarify the plan with the user in the main conversation (skill `orion:clarify-plan`: at most 3 questions per turn, acceptance criteria with IDs, data and limits); the assignment is built from that plan.
 2. **The worker scopes, then builds.**
    - **Step 0, read-only scope (decision 2026-11-24):** before writing code, the worker lists the touch points (files, functions, tests) with counts and estimates files and minutes. Above the task budget (~15 minutes or ~5 files) it writes no code: it hands back a split proposal (`Task: 1 of M` …, each with its files and tests), and the orchestrator launches those tasks to fresh agents. Reason: a task labelled «single» touched 7 couplings, ran 2 h 16 min and reached 414k context.
    - It runs only its new tests and the touched area's tests; the orchestrator runs the full fast suite once per batch, at integration, and every heavy run one at a time (skill `orion:risk-levels`, Which tests to run). The brief names the project's never-skip test sets.
