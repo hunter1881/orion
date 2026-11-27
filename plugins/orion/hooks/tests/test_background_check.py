@@ -10,12 +10,16 @@ Guards:
   * output per event: SessionStart plain text, PostToolUse additionalContext (completed runs only), SubagentStop
     systemMessage; nothing is printed when nothing is found;
   * the check is read-only (no kill call) and fails open (any error: exit 0, no output);
+  * orphans (parent gone, any session) and whole-disk searches are listed with kind and stop command; editors, language
+    servers, MCP servers and dev servers never; live parents in other sessions never; output capped at 5 + "+N more";
   * the process table readers work on this machine, and the hook is registered in hooks.json.
 The process table is injected, so these tests never depend on, or touch, real processes.
 """
+import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -46,6 +50,12 @@ def scan(procs, min_age=HOUR, hook_parent=SESSION):
         table.append(bc.Proc(SESSION, 1, 'claude', 9 * HOUR, 'claude'))
     table.append(bc.Proc(HOOK_PID, hook_parent, 'python', 1.0, 'python -I background_check.py'))
     return bc.find_orphans(table, min_age, own_pid=HOOK_PID)
+
+
+def table_of(procs):
+    """The scan() table (session process and hook process added) without running the scan."""
+    return [bc.Proc(SESSION, 1, 'claude', 9 * HOUR, 'claude'), *procs,
+            bc.Proc(HOOK_PID, SESSION, 'python', 1.0, 'python -I background_check.py')]
 
 
 def run_main(lister, payload, project=None, monkeypatch=None):
@@ -136,8 +146,9 @@ def test_python_chain_without_claude_is_not_listed():
     assert scan(procs, hook_parent=100) == []
 
 
-def test_python_under_shell_with_dead_parent_is_not_listed():
-    assert scan([proc(10, 'python', cmd='python x.py', ppid=999)]) == []
+def test_python_with_dead_parent_is_listed_as_an_orphan():  # was "not listed" before orphans were added (2026-11-27)
+    found = bc.find_background(table_of([proc(10, 'python', cmd='python x.py', ppid=999)]), HOUR, HOOK_PID)
+    assert [(f.proc.pid, f.kind, f.what) for f in found] == [(10, 'orphan', 'long run')]
 
 
 def test_parent_cycle_terminates():
@@ -218,14 +229,14 @@ def test_command_is_flattened_and_shortened():
     text = bc.message([proc(1, 'bash', cmd=long_cmd)], HOUR)
     entry = text.splitlines()[-1]
     assert len(text.splitlines()) == 2  # header + one entry: the newline in the command did not split it
-    assert '\x00' not in text and entry.endswith('...') and len(entry) < bc.MAX_COMMAND_CHARS + 60
+    assert '\x00' not in text and entry.endswith('...') and len(entry) < bc.MAX_COMMAND_CHARS + 130
 
 
 def test_message_caps_the_list():
     found = [proc(i, 'bash', cmd=LOOP) for i in range(1, 14)]
     lines = bc.message(found, HOUR).splitlines()
     assert sum(line.startswith('- PID') for line in lines) == bc.MAX_LISTED
-    assert lines[-1] == '- ... and 3 more'
+    assert lines[-1] == f'- +{13 - bc.MAX_LISTED} more'
 
 
 def test_age_text_minutes_and_hours():
@@ -300,10 +311,84 @@ def test_scan_and_report_never_call_a_kill(monkeypatch, tmp_path):
     assert code == 0 and 'PID 7' in out
 
 
-def test_no_kill_or_terminate_in_the_source():
-    source = (HOOKS / 'background_check.py').read_text(encoding='utf-8')
-    for word in ('os.kill', 'killpg', 'terminate', 'TerminateProcess', 'taskkill', 'signal.'):
-        assert word not in source.replace('Nothing was stopped', ''), word
+KILL_TEXT = re.compile(r'\b(?:task)?kill\b|stop-process|\bterminate\b|\bpkill\b|\bkillall\b', re.IGNORECASE)
+KILL_CALLS = {'kill', 'killpg', 'terminate', 'send_signal', 'TerminateProcess', 'NtTerminateProcess',
+              'TerminateJobObject', 'pidfd_send_signal', 'abort'}
+RUNNER_CALLS = {'run', 'Popen', 'call', 'check_call', 'check_output', 'system', 'popen', 'startfile', 'ShellExecuteW'}
+SOURCE_TREE = ast.parse((HOOKS / 'background_check.py').read_text(encoding='utf-8'))
+
+
+def _call_name(func):
+    return func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ''
+
+
+def _all_calls():
+    return [n for n in ast.walk(SOURCE_TREE) if isinstance(n, ast.Call)]
+
+
+def _arg_strings(node):
+    """Every string an argument can carry: constants (also inside f-strings, lists, sums) and what literal_eval folds."""
+    out = [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    try:
+        out.append(str(ast.literal_eval(node)))
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        pass
+    return out
+
+
+# The check is on CALLS in the syntax tree, not on words: the hook may PRINT a stop command (stop_command returns text)
+# but must never run one. The old word scan flagged the printed text and invited a split string to get past it.
+def test_the_hook_never_calls_a_kill_function():
+    bad = [(_call_name(c.func), c.lineno) for c in _all_calls()
+           if _call_name(c.func) in KILL_CALLS or _call_name(c.func).startswith(('exec', 'spawn'))]
+    assert bad == []
+
+
+def test_the_hook_does_not_import_signal():
+    names = set()
+    for n in ast.walk(SOURCE_TREE):
+        if isinstance(n, ast.Import):
+            names |= {a.name.split('.')[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            names.add((n.module or '').split('.')[0])
+    assert 'signal' not in names
+
+
+def test_no_process_starting_call_carries_kill_text():
+    bad = [c.lineno for c in _all_calls() if _call_name(c.func) in RUNNER_CALLS and KILL_TEXT.search(
+        ' '.join(s for a in [*c.args, *(k.value for k in c.keywords)] for s in _arg_strings(a)))]
+    assert bad == []
+
+
+def test_no_getattr_lookup_of_a_kill_function():
+    bad = [c.lineno for c in _all_calls() if _call_name(c.func) == 'getattr' and len(c.args) > 1
+           and any(KILL_TEXT.search(s) or s in KILL_CALLS for s in _arg_strings(c.args[1]))]
+    assert bad == []
+
+
+def test_open_process_never_asks_for_terminate_or_all_access():
+    for c in _all_calls():
+        if _call_name(c.func) == 'OpenProcess' and c.args:
+            access = c.args[0]
+            assert isinstance(access, ast.Constant) and isinstance(access.value, int), ast.dump(access)
+            assert not access.value & 0x0001 and access.value != 0x1F0FFF, hex(access.value)
+
+
+def test_kill_text_appears_only_inside_stop_command_and_as_one_plain_string():
+    func = next(n for n in ast.walk(SOURCE_TREE) if isinstance(n, ast.FunctionDef) and n.name == 'stop_command')
+    inside = {id(n) for n in ast.walk(func)}
+    outside = [n.lineno for n in ast.walk(SOURCE_TREE) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+               and id(n) not in inside and re.search(r'\btaskkill\b|stop-process', n.value, re.IGNORECASE)]
+    assert outside == []
+    pieces = [n.value for n in ast.walk(func) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    assert any('taskkill -PID' in piece for piece in pieces), 'write the Windows stop command as one plain string'
+
+
+def test_stop_command_result_is_never_passed_to_a_runner():
+    parents = {id(c): p for p in ast.walk(SOURCE_TREE) for c in ast.iter_child_nodes(p)}
+    for c in [c for c in _all_calls() if _call_name(c.func) == 'stop_command']:
+        parent = parents.get(id(c))
+        assert not (isinstance(parent, ast.Call) and _call_name(parent.func) in RUNNER_CALLS), c.lineno
 
 
 def test_lister_error_fails_open(monkeypatch, tmp_path):
@@ -478,17 +563,19 @@ def test_only_this_sessions_orphan_is_listed_among_two_sessions():
     assert [p.pid for p in scan(other_session() + [mine])] == [102]
 
 
-def test_process_outside_any_claude_is_not_listed():
-    assert scan([proc(10, 'bash', cmd=LOOP, ppid=1)]) == []
+def test_wait_loop_whose_parent_is_alive_outside_any_claude_is_not_listed():
+    table = [bc.Proc(50, 0, 'explorer', 9 * HOUR, 'explorer'), proc(10, 'bash', cmd=LOOP, ppid=50)]
+    assert scan(table) == []
 
 
-def test_nothing_is_listed_when_the_session_process_is_not_found():
-    table = [proc(10, 'bash', cmd=LOOP, ppid=1), bc.Proc(HOOK_PID, 1, 'python', 1.0, 'python hook')]
-    assert bc.find_orphans(table, HOUR, own_pid=HOOK_PID) == []
+def test_only_orphans_are_listed_when_the_session_process_is_not_found():
+    live = [bc.Proc(50, 0, 'explorer', 9 * HOUR, 'explorer'), proc(11, 'bash', cmd=LOOP, ppid=50)]
+    table = [proc(10, 'bash', cmd=LOOP, ppid=1), *live, bc.Proc(HOOK_PID, 1, 'python', 1.0, 'python hook')]
+    assert [p.pid for p in bc.find_orphans(table, HOUR, own_pid=HOOK_PID)] == [10]
 
 
 def test_nothing_is_listed_when_the_hook_is_not_in_the_table():
-    table = [bc.Proc(SESSION, 1, 'claude', HOUR, 'c'), proc(10, 'bash', cmd=LOOP)]
+    table = [bc.Proc(SESSION, 1, 'claude', 9 * HOUR, 'c'), proc(10, 'bash', cmd=LOOP)]
     assert bc.find_orphans(table, HOUR, 0) == []
 
 
@@ -631,3 +718,321 @@ def test_more_password_forms_are_hidden(cmd, secret):
 ])
 def test_flags_that_are_not_passwords_stay_readable(cmd):
     assert bc.redact(cmd) == cmd
+
+
+# ---------------------------------------------------------------- orphans and whole-disk searches (2026-11-27)
+# Incident: two agents left `find / -name console-...` running for hours; the check only knew wait loops and python.
+
+FIND_DISK = 'find / -name console-2026-11-27T17-33-53*'
+WIN_FIND = '"C:\\Program Files\\Git\\usr\\bin\\find.exe" /c -name console-2026*'
+
+
+def orphans(procs, min_age=HOUR):
+    return bc.find_background(table_of(procs), min_age, HOOK_PID)
+
+
+def test_old_whole_disk_find_orphan_is_reported_with_its_stop_command():
+    found = orphans([proc(10, 'find', cmd=FIND_DISK, ppid=999)])
+    assert [(f.proc.pid, f.kind, f.what) for f in found] == [(10, 'orphan', 'whole-disk search')]
+    text = bc.message(found, HOUR)
+    assert 'orphan, parent gone' in text and 'started 20' in text and 'running 2 h 00 min' in text
+    assert f'`{bc.stop_command(10)}`' in text and 'console-2026-11-27T17-33-53*' in text
+
+
+def test_young_whole_disk_find_orphan_is_not_reported():
+    assert orphans([proc(10, 'find', age=HOUR - 1, cmd=FIND_DISK, ppid=999)]) == []
+
+
+def test_stop_command_by_platform():
+    assert bc.stop_command(77, windows=True) == 'taskkill -PID 77 -F'
+    assert bc.stop_command(77, windows=False) == 'kill 77'
+
+
+@pytest.mark.parametrize('name,cmd', [
+    ('find', 'find / -name x'),
+    ('find', 'find /c/ -name x'),
+    ('find', 'find /c -type f'),
+    ('find', 'find C: -name x'),
+    ('find', 'find "C:\\" -name x'),
+    ('find', WIN_FIND),
+    ('find', 'find /home /mnt/c -name x'),
+    ('grep', 'grep -rn needle /'),
+    ('grep', 'grep -R needle /c/'),
+    ('grep', 'grep --recursive needle C:\\'),
+    ('rg', 'rg needle /'),
+    ('rg', 'rg -i needle C:\\'),
+    ('powershell', 'powershell -Command "Get-ChildItem -Path C:\\ -Recurse -Filter x*"'),
+    ('pwsh', 'pwsh -c "gci C:\\ -r | Select-String x"'),
+    ('cmd', 'cmd /c dir /s /b C:\\ > out.txt'),
+])
+def test_whole_disk_searches_are_recognized(name, cmd):
+    assert bc.whole_disk_search(proc(1, name, cmd=cmd))
+
+
+@pytest.mark.parametrize('name,cmd', [
+    ('find', 'find . -name x'),
+    ('find', 'find /c/Users/me/project -name x'),
+    ('find', 'find src tests -name x'),
+    ('find', 'find -name x'),
+    ('grep', 'grep needle /'),  # not recursive
+    ('grep', 'grep -rn needle src'),
+    ('rg', 'rg needle src'),
+    ('powershell', 'powershell -Command "Get-ChildItem -Path C:\\ -Filter x*"'),  # not recursive
+    ('powershell', 'powershell -Command "Get-ChildItem -Recurse src"'),
+    ('cmd', 'cmd /c dir /s src'),
+    ('cmd', 'cmd /c dir C:\\'),
+])
+def test_bounded_searches_are_not_whole_disk(name, cmd):
+    assert not bc.whole_disk_search(proc(1, name, cmd=cmd))
+
+
+def test_whole_disk_find_under_this_session_is_reported_as_own_session():
+    found = orphans([proc(10, 'find', cmd=FIND_DISK, ppid=SESSION)])
+    assert [(f.proc.pid, f.kind) for f in found] == [(10, 'own session')]
+    assert 'own session' in bc.message(found, HOUR)
+
+
+def test_bounded_find_under_this_session_is_not_reported():
+    assert orphans([proc(10, 'find', cmd='find src -name x', ppid=SESSION)]) == []
+
+
+def test_whole_disk_find_with_a_live_parent_in_another_session_is_not_reported():
+    assert orphans(other_session() + [proc(204, 'find', cmd=FIND_DISK, ppid=201)]) == []
+
+
+def test_old_orphan_wait_loop_from_another_session_is_reported():
+    found = orphans([proc(10, 'bash', cmd=LOOP, ppid=999)])
+    assert [(f.proc.pid, f.kind, f.what) for f in found] == [(10, 'orphan', 'wait loop')]
+
+
+@pytest.mark.parametrize('name,cmd', [
+    ('python', 'python bench.py --hours 3'),
+    ('python3', 'python3 -m pytest tests'),
+    ('node', 'node scripts/build.js'),
+    ('pytest', 'pytest -x tests'),
+    ('npx', 'npx playwright test'),
+    ('dotnet', 'dotnet test src/App.sln'),
+    ('stryker', 'stryker run'),
+    ('dotnet', 'dotnet stryker --project x.csproj'),
+])
+def test_orphan_long_runs_from_another_session_are_reported(name, cmd):
+    found = orphans([proc(10, name, cmd=cmd, ppid=999)])
+    assert [(f.proc.pid, f.kind, f.what) for f in found] == [(10, 'orphan', 'long run')]
+
+
+def test_dotnet_that_is_not_a_test_or_stryker_run_is_not_reported():
+    assert orphans([proc(10, 'dotnet', cmd='dotnet build', ppid=999)]) == []
+
+
+def test_young_orphan_long_run_is_not_reported():
+    assert orphans([proc(10, 'python', age=HOUR - 1, cmd='python bench.py', ppid=999)]) == []
+
+
+@pytest.mark.parametrize('name,cmd', [
+    ('node', 'node C:\\x\\node_modules\\typescript\\lib\\tsserver.js --useInferredProjectPerProjectRoot'),
+    ('node', 'node /x/node_modules/typescript-language-server/lib/cli.mjs --stdio'),
+    ('node', 'node /x/node_modules/pyright/langserver.index.js --stdio'),
+    ('python', 'python -m pylsp'),
+    ('node', 'node /x/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js'),
+    ('npx', 'npx -y @upstash/context7-mcp'),
+    ('npx', 'npx @playwright/mcp@latest'),
+    ('python', 'python -m my_mcp_server --port 9'),
+    ('node', 'node C:\\Microsoft VS Code\\resources\\app\\out\\bootstrap-fork --type=extensionHost'),
+    ('node', 'node node_modules/vite/bin/vite.js'),
+    ('node', 'node node_modules/.bin/next dev'),
+    ('python', 'python -m http.server 8000'),
+    ('python', 'python manage.py runserver'),
+    ('python', 'python -m uvicorn app:app'),
+    ('node', 'node C:\\x\\node_modules\\@anthropic-ai\\claude-code\\cli.js'),
+    ('pytest', 'pytest --watch'),
+])
+def test_editors_language_servers_mcp_and_dev_servers_are_never_reported(name, cmd):
+    assert orphans([proc(10, name, cmd=cmd, ppid=999)]) == []
+    assert orphans([proc(10, name, cmd=cmd, ppid=SESSION)]) == []
+
+
+def test_orphan_with_a_live_parent_in_another_session_is_not_reported():
+    assert orphans(other_session()) == []  # python 202 runs under bash 201 under another live claude
+    assert orphans(other_session() + [proc(204, 'python', cmd='python x.py', ppid=201)]) == []
+
+
+def test_a_parent_younger_than_its_child_means_a_reused_pid_and_an_orphan():
+    parent = bc.Proc(300, SESSION, 'bash', 60.0, 'bash')
+    found = orphans([parent, proc(10, 'python', cmd='python x.py', ppid=300)])
+    assert [(f.proc.pid, f.kind) for f in found] == [(10, 'orphan')]
+
+
+def test_parent_pid_zero_is_never_an_orphan():
+    assert orphans([proc(10, 'python', cmd='python x.py', ppid=0)]) == []
+
+
+def test_search_or_shell_child_of_init_is_an_orphan_but_a_run_under_init_is_a_service():
+    init = bc.Proc(1, 0, 'systemd', 99 * HOUR, 'systemd')
+    found = orphans([init, proc(10, 'find', cmd=FIND_DISK, ppid=1), proc(11, 'bash', cmd=LOOP, ppid=1),
+                     proc(12, 'node', cmd='node build.js', ppid=1), proc(13, 'python', cmd='python x.py', ppid=1)])
+    assert sorted(f.proc.pid for f in found) == [10, 11]
+
+
+def test_run_under_an_absent_init_is_a_service_not_an_orphan():  # macOS: launchd is root's, not in `ps -u`
+    assert orphans([proc(12, 'python', cmd='python daemon.py', ppid=1)]) == []
+
+
+def test_python_directly_under_claude_stays_unreported():  # an MCP server started by Claude Code
+    assert orphans([proc(10, 'python', cmd='python server.py', ppid=SESSION)]) == []
+
+
+def test_orphan_command_line_is_redacted():
+    cmd = 'python bench.py --api-key hunter2secret --token=abc123xyz'
+    text = bc.message(orphans([proc(10, 'python', cmd=cmd, ppid=999)]), HOUR)
+    assert 'hunter2secret' not in text and 'abc123xyz' not in text and 'python bench.py' in text
+
+
+def test_output_is_capped_at_five_entries_plus_a_more_line():
+    procs = [proc(i, 'find', cmd=FIND_DISK, ppid=999) for i in range(10, 18)]
+    lines = bc.message(orphans(procs), HOUR).splitlines()
+    assert bc.MAX_LISTED == 5
+    assert len(lines) == 1 + 5 + 1 and lines[-1] == '- +3 more'
+
+
+def test_orphans_are_reported_through_main_on_session_start(monkeypatch, tmp_path):
+    code, out = run_main(lambda: [proc(10, 'find', cmd=FIND_DISK, ppid=999)], {'hook_event_name': 'SessionStart'},
+                         tmp_path, monkeypatch)
+    assert code == 0 and 'PID 10 (orphan, parent gone; whole-disk search)' in out
+
+
+def test_the_hook_process_itself_is_never_reported_as_an_orphan():
+    table = [bc.Proc(HOOK_PID, 999, 'python', 99 * HOUR, 'python -I background_check.py')]
+    assert bc.find_background(table, HOUR, HOOK_PID) == []
+
+
+def test_start_time_is_now_minus_the_age():
+    import time
+    now = 1_800_000_000.0
+    found = orphans([proc(10, 'find', age=2 * HOUR, cmd=FIND_DISK, ppid=999)])
+    expected = time.strftime('%Y-%m-%d %H:%M', time.localtime(now - 2 * HOUR))
+    assert f'started {expected},' in bc.message(found, HOUR, now=now)
+
+
+# ---------------------------------------------------------------- correction round 1 (2026-11-27)
+
+@pytest.mark.parametrize('name,cmd', [
+    ('python', 'python -m pytest tests/mcp/test_tools.py'),
+    ('pytest', 'pytest tests/serve/ -x'),
+    ('python', 'python serve.py --bench'),
+    ('python', 'python F:\\DevCache\\lsp\\bench.py'),
+    ('node', 'node F:\\DevCache\\lsp\\node\\node_modules\\@stryker-mutator\\core\\bin\\stryker.js run'),
+    ('python', 'python tools/eslint_summary.py'),
+    ('python', 'python -m pytest tests/cursor/test_paging.py'),
+    ('python', 'python scripts/context7_cache.py'),
+    ('node', 'node scripts/webpack-stats.js'),
+    ('python', 'python -m pytest tests -k jupyter'),
+    ('python', 'python C:\\Users\\me\\.vscode\\scratch\\bench.py'),
+    ('node', 'node build.js watch --serve-docs'),
+    ('npx', 'npx -y stryker run'),
+])
+def test_paths_and_arguments_that_merely_contain_a_service_word_are_still_reported(name, cmd):
+    assert [f.what for f in orphans([proc(10, name, cmd=cmd, ppid=999)])] == ['long run']
+
+
+@pytest.mark.parametrize('name,cmd', [
+    ('node', 'node /x/node_modules/.bin/vite serve'),
+    ('npx', 'npx serve dist'),
+    ('node', 'node /x/node_modules/.bin/next dev'),
+    ('python', 'python manage.py runserver 0.0.0.0:8000'),
+    ('python', 'python -m flask run'),
+    ('node', 'node /x/node_modules/.bin/ng serve'),
+    ('node', 'node /x/node_modules/eslint/bin/eslint.js --watch'),
+    ('python', 'python -m jupyter lab'),
+    ('node', 'node C:\\Users\\u\\.vscode\\extensions\\ms-python\\server.js'),
+    ('node', 'node /x/node_modules/@scope/pkg-language-server/bin/main.js --stdio'),
+])
+def test_programs_that_are_services_by_identity_or_subcommand_are_ignored(name, cmd):
+    assert orphans([proc(10, name, cmd=cmd, ppid=999)]) == []
+
+
+def test_next_build_and_flask_other_subcommands_are_not_services():
+    assert [f.what for f in orphans([proc(10, 'node', cmd='node /x/node_modules/.bin/next build', ppid=999)])] == ['long run']
+    assert [f.what for f in orphans([proc(10, 'python', cmd='python -m flask routes', ppid=999)])] == ['long run']
+
+
+def test_identity_of_python_node_and_npx_commands():
+    assert bc.identity(proc(1, 'python', cmd='python -I -m pytest tests'))[0] == ['pytest']
+    assert bc.identity(proc(1, 'python', cmd='python -c "import time"')) == ([], None)
+    assert bc.identity(proc(1, 'python', cmd='python -X utf8 bench.py run'))[0] == ['bench']
+    assert bc.identity(proc(1, 'python', cmd='python -X utf8 bench.py run'))[1] == 'run'
+    assert 'typescript-language-server' in bc.identity(
+        proc(1, 'node', cmd='node --max-old-space-size=4096 /x/node_modules/typescript-language-server/lib/cli.mjs'))[0]
+    assert '@upstash/context7-mcp' in bc.identity(proc(1, 'npx', cmd='npx -y @upstash/context7-mcp@latest'))[0]
+
+
+# F2: a native run started from Git Bash keeps an MSYS bash stub as its parent; the stub's own parent is gone
+def test_native_run_behind_an_orphaned_git_bash_stub_is_an_orphan():
+    stub = bc.Proc(1272, 38240, 'bash', 2 * HOUR, 'C:/Program Files/Git/usr/bin/bash.exe -c ( python -c x & )')
+    run = bc.Proc(33724, 1272, 'python', 2 * HOUR - 0.03, 'C:/Python314/python.exe -c time.sleep(9999)')
+    assert [(f.proc.pid, f.kind) for f in orphans([stub, run])] == [(33724, 'orphan')]
+
+
+def test_two_stubs_deep_behind_a_gone_parent_is_an_orphan():
+    procs = [proc(1, 'bash', cmd='bash', ppid=999), proc(2, 'cmd', cmd='cmd', ppid=1),
+             proc(3, 'python', cmd='python x.py', ppid=2)]
+    assert 3 in [f.proc.pid for f in orphans(procs)]
+
+
+def test_run_behind_shells_whose_top_is_alive_is_not_an_orphan():
+    procs = [bc.Proc(50, 0, 'explorer', 9 * HOUR, 'explorer'), proc(1, 'bash', cmd='bash', ppid=50),
+             proc(2, 'python', cmd='python x.py', ppid=1)]
+    assert orphans(procs) == []
+
+
+def test_a_non_shell_between_the_run_and_the_gone_parent_stops_the_walk():
+    procs = [proc(1, 'bash', cmd='bash', ppid=999), proc(2, 'makeprog', cmd='make', ppid=1),
+             proc(3, 'python', cmd='python x.py', ppid=2)]
+    assert 3 not in [f.proc.pid for f in orphans(procs)]
+
+
+def test_shell_chain_longer_than_max_ancestors_is_not_followed():
+    procs = [proc(1, 'bash', cmd='bash', ppid=999)]
+    for i in range(2, bc.MAX_ANCESTORS + 3):
+        procs.append(proc(i, 'bash', cmd='bash', ppid=i - 1))
+    procs.append(proc(500, 'python', cmd='python x.py', ppid=bc.MAX_ANCESTORS + 2))
+    assert 500 not in [f.proc.pid for f in orphans(procs)]
+
+
+# F3: a reused parent PID whose new owner has no readable creation time (Windows reader: age None)
+def test_parent_pid_reused_by_a_process_with_unknown_age_is_gone():
+    reused = bc.Proc(300, 4, 'chrome', None, None)
+    found = orphans([reused, bc.Proc(10, 300, 'find', 2 * HOUR, FIND_DISK)])
+    assert [f.kind for f in found] == ['orphan']
+
+
+def test_parent_with_a_known_older_age_is_alive():
+    parent = bc.Proc(300, 4, 'chrome', 9 * HOUR, 'chrome')
+    assert orphans([parent, bc.Proc(10, 300, 'find', 2 * HOUR, FIND_DISK)]) == []
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='the Windows reader')
+def test_windows_reader_gives_a_known_age_to_the_parent_of_a_candidate():
+    procs = bc.windows_processes()
+    by_pid = {p.pid: p for p in procs}
+    me = by_pid[os.getpid()]
+    assert me.age_s is not None and by_pid[me.ppid].age_s is not None
+
+
+def test_stop_command_defaults_to_this_platform():
+    assert bc.stop_command(5) == bc.stop_command(5, windows=(os.name == 'nt'))
+
+
+def test_identity_edge_cases():
+    assert bc.identity(proc(1, 'py', cmd='py -3 -m pytest tests'))[0] == ['pytest']
+    assert bc.identity(proc(1, 'python', cmd='python -m')) == ([], None)  # -m without a module
+    assert bc.identity(proc(1, 'node', cmd='node -r ./preload.js bench.js run')) == (['bench'], 'run')
+    assert 'stryker-cli' in bc.identity(proc(1, 'npx', cmd='npx -p stryker-cli stryker run'))[0]
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='the Windows reader')
+def test_windows_reader_reads_the_age_of_a_parent_that_is_not_itself_a_candidate():
+    procs = bc.windows_processes()
+    by_pid = {p.pid: p for p in procs}
+    plain_parents = {by_pid[p.ppid] for p in procs if p.cmd is not None and p.ppid in by_pid
+                     and by_pid[p.ppid].cmd is None}
+    assert any(q.age_s is not None for q in plain_parents)
