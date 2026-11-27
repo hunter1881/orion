@@ -1,0 +1,48 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+C:\src\app\UnitTest1.cs(8,47): warning NUnit2007: The actual value should not be a constant - perhaps the actual value and the expected value have switched places (https://github.com/nunit/nunit.analyzers/tree/master/documentation/NUnit2007.md) [C:\src\app\Probe_nunit.csproj]
+C:\src\app\UnitTest1.cs(8,61): warning NUnit2009: The actual and the expected argument is the same '2' (https://github.com/nunit/nunit.analyzers/tree/master/documentation/NUnit2009.md) [C:\src\app\Probe_nunit.csproj]
+  Probe_nunit -> C:\src\app\bin\Debug\net10.0\Probe_nunit.dll
+Test run for C:\src\app\bin\Debug\net10.0\Probe_nunit.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+  Failed Add_fails [33 ms]
+  Error Message:
+     Assert.That(Calc.Add(2, 3), Is.EqualTo(5))
+  Expected: 5
+  But was:  -1
+
+  Stack Trace:
+     at Probe.Tests.Add_fails() in C:\src\app\UnitTest1.cs:line 5
+
+1)    at Probe.Tests.Add_fails() in C:\src\app\UnitTest1.cs:line 5
+
+
+  Standard Output Messages:
+ captured stdout line
+
+
+  Skipped Ignored [< 1 ms]
+  Failed Message_fails [1 ms]
+  Error Message:
+     custom message -1 != 5
+Assert.That(Calc.Add(2,3) > 0, Is.True)
+  Expected: True
+  But was:  False
+
+  Stack Trace:
+     at Probe.Tests.Message_fails() in C:\src\app\UnitTest1.cs:line 7
+
+1)    at Probe.Tests.Message_fails() in C:\src\app\UnitTest1.cs:line 7
+
+
+  Failed Throws_fails [2 ms]
+  Error Message:
+   System.InvalidOperationException : boom detail
+  Stack Trace:
+     at Probe.Calc.Boom() in C:\src\app\UnitTest1.cs:line 2
+   at Probe.Tests.Throws_fails() in C:\src\app\UnitTest1.cs:line 6
+   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+
+
+Failed!  - Failed:     3, Passed:     1, Skipped:     1, Total:     5, Duration: 39 ms - Probe_nunit.dll (net10.0)

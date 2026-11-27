@@ -20,6 +20,8 @@ import ast
 import collections
 import configparser
 import datetime as dt
+import fnmatch
+import functools
 import hashlib
 import json
 import os
@@ -31,6 +33,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 
 REF_PREFIX = "refs/rounds/"
@@ -54,34 +57,135 @@ FAILURE_SAMPLES = (
     "FAIL: test_x (tests.test_x.T.test_x)", "FAILED (failures=1)", "Ran 1 test in 0.001s", "Error", "Exception",
     "error", "failed", "Failed", "ERROR", "FAIL", "assert", "KeyError: 'x'", "TypeError: bad operand",
     "short test summary info", "Captured stdout call", "FAILURES", "=== 1 failed in 0.12s ===",
+    "error CS0117: 'Calc' does not contain a definition for 'Add'", "error CS1002: ; expected",
+    "error TS2339: Property 'x' does not exist on type 'Y'", "error TS2304: Cannot find name 'x'",
+    "Assert.Equal() Failure: Values differ", "Assert.AreEqual failed.", "Assert.IsTrue failed.",
+    "Test method X.Y threw exception:", "Failed!  - Failed: 3, Passed: 1, Skipped: 1, Total: 5",
+    "Test run summary: Failed!", "Executed 1 of 5 (1 FAILED)", "TOTAL: 3 FAILED, 1 SUCCESS", "1 specs, 1 failure",
+    # labels that every equality or boolean failure of the dotnet and JS runners prints (the VALUES stay specific)
+    "Expected: True", "Actual:   False", "Expected: False", "Actual:   True", "But was:  False", "But was:  True",
+    "Assert.True() Failure", "Assert.False() Failure", "Assert.True Failure", "Assert.False Failure", "Assert.NotNull() Failure", "Assert.Null() Failure",
+    "Xunit.Sdk.XunitException", "Xunit.MicrosoftTestingPlatform.XunitException: Assert.True() Failure",
+    "expected false to be true // Object.is equality", "expected true to be false // Object.is equality",
+    "- Expected", "+ Received", "Expected false to be true.", "Expected true to be false.",
+    "The name 'x' does not exist in the current context",
+    "The type or namespace name 'X' could not be found (are you missing a using directive or an assembly reference?)",
+    "Module '\"x\"' has no exported member 'y'.",
 )
+# A compile error is identified by its code plus the member it names: a pattern that matches only the code is generic.
 # Allow-list: only the lines where a runner REPORTS a failure can carry the reason (Python runners).
 FAILURE_LINE_RES = (
     re.compile(r"^E\s+(.+)$"),                    # pytest detail lines
     re.compile(r"^FAILED \S+ - (.+)$"),           # pytest short summary, after the test id
     re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Error|Exception|Failure|Exit)\b.*)$"),  # exception lines
 )
-TEST_NAME_RE = re.compile(r"\bdef\s+(test\w*)|\b(?:it|test)\s*\(\s*['\"`]([^'\"`]+)")
+# Compile errors (dotnet `error CS0117: ...`, tsc `error TS2339: ...`): the location prefix and the trailing
+# `[project.csproj]` are dropped, the diagnostic itself is the reason.
+COMPILE_ERROR_RE = re.compile(
+    r"^(?:.*?\(\d+(?:,\d+)?\)\s*:\s*|.*?:\d+:\d+\s+-\s+|)(error (?:CS|TS)\d+:.+?)"
+    r"(?:\s+\[[^\]]*\.(?:csproj|vbproj|fsproj|sln|slnx)\])?\s*$"
+)
+# Runners that print the detail indented or after a header: (start, stop, skip). The reason is the text BETWEEN
+# a start line and the first stop line (so stack traces, captured stdout and code frames are never included).
+# VSTest (`dotnet test`: xUnit, NUnit, MSTest), Microsoft.Testing.Platform, Vitest, Jasmine, Karma.
+_VSTEST_HEADER = r"^  (?:Failed|Skipped|Passed) \S.* \[(?:< ?)?[\d.,]+ ?m?s\]$"
+FAILURE_BLOCKS = (
+    (re.compile(r"^\s+Error Message:\s*$"),
+     re.compile(r"^\s+(?:Stack Trace:|Standard (?:Output|Error) Messages:)\s*$|" + _VSTEST_HEADER), None),
+    (re.compile(r"^failed \S.*\((?:< ?)?\d[\d.,]*\s?m?s\)$"),
+     re.compile(r"^ {4}at |^(?:failed|skipped|passed) \S|\) failed with \d+ error|^Exit code:"
+                r"|^\s+(?:Standard output|Error output)\s*$"),
+     re.compile(r"^\s+from .+\(net[\w.]+\|\w+\)\s*$")),
+    (re.compile(r"^ FAIL  \S.* > .*$"), re.compile(r"^ ❯ |^⎯"), None),
+    (re.compile(r"^\s+Message:\s*$"), re.compile(r"^\s+Stack:\s*$|^\d+\) |^Pending:|^\d+ specs?, "), None),
+    (re.compile(r"^.+ FAILED$"), re.compile(r"^\t\s*at |^\S"), None),
+)
+MAX_BLOCK_LINES = 60  # a block that never stops (unknown format) must not swallow the rest of the output
+# NUnit echoes the assertion expression above `Expected:`; it is source, never the reason.
+ECHOED_ASSERT_RE = re.compile(r"^Assert\.That\(.*\)$")
+# MSTest wraps an exception as "Test method <Namespace.Class.Method> threw exception:" (the test's own name) and
+# appends the source text of the arguments to a failed assert: `'expected' expression: 'Calc.Add(2, 3)'`.
+TEST_IDENTITY_LINE_RE = re.compile(r"^Test method \S+ threw exception:$")
+# The expression may contain quotes and spaces: it ends at a quote followed by `, 'name' expression:`, by `.` and a space, or by the end.
+ECHOED_EXPRESSION_RE = re.compile(r"\s*'\w+' expression: '.*?'(?=,\s*'\w+' expression: |\.\s|[.,]?\s*$)[.,]?")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")  # colour and cursor codes (FORCE_COLOR=1)
+# A run that executed nothing proves nothing, whatever its exit code.
+NO_TESTS_RE = re.compile(
+    r"^\s*(?:warning:\s*)?(?:No test matches the given testcase filter|No test is available|No test files found"
+    r"|No affected test files found|No specs found|Zero tests ran"
+    r"|Tests\s+no tests\b|Tests\s+(?:\d+ (?:skipped|todo)(?: \| )?)+\s*\(\d+\)\s*$)",  # Vitest -t matching nothing
+    re.IGNORECASE | re.MULTILINE)
+# A runner summary that shows at least one test executed. A solution with several test projects prints the
+# "no test" message for one project while another ran: that run did execute tests.
+TESTS_RAN_RE = re.compile(
+    r"\bTotal:\s*[1-9]\d*\b"                              # VSTest: Passed!  - Failed: 0, Passed: 1, ..., Total: 1
+    r"|^\s*total:\s*[1-9]\d*\s*$"                         # Microsoft.Testing.Platform summary
+    r"|^\s*Tests\s+.*\b[1-9]\d* (?:passed|failed)"        # Vitest
+    r"|\b[1-9]\d* specs?, \d+ failures?"                  # Jasmine
+    r"|\bExecuted [1-9]\d* of \d+", re.MULTILINE)         # Karma
+# Test, method, class and suite names: they appear in runner headers and in some messages ("Test method X threw").
+# Two groups: (1) Python `def test_x` and C# test methods, (2) the string of JS `it/test/describe(...)`.
+TEST_NAME_RE = re.compile(
+    r"\b(?:def\s+(?=test)|(?:void|Task)\s+)([A-Za-z_]\w*)\s*\("
+    r"|\b(?:it|test|describe|context|suite)\s*\(\s*['\"`]([^'\"`]+)")
 
 CODE_SUFFIXES = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".cs"}
 TEST_PATH_RE = re.compile(
     r"(^|/)(tests?|__tests__|spec|specs)/|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec)\.[cm]?[jt]sx?$"
-    r"|Tests?\.cs$|\.Tests?/|(^|/)conftest\.py$"
+    r"|Specs?\.[cm]?[jt]sx?$"  # Jasmine: fooSpec.js
+    r"|Tests?\d*\.cs$"  # FooTest.cs, FooTests.cs, UnitTest1.cs
+    r"|(^|/)[^/]*Tests?/"  # Foo.Tests/, Foo.UnitTests/, Foo.IntegrationTests/, FooTests/
+    r"|(^|/)conftest\.py$"
 )
-# Config files that decide which tests run. conftest.py is Python code and is compared with `ast` instead.
-TEST_CONFIG_FILES = ("pyproject.toml", "pytest.toml", ".pytest.toml", "pytest.ini", "setup.cfg", "tox.ini",
-                     "package.json",
-                     "jest.config.js", "jest.config.ts", "vitest.config.ts", "vitest.config.js",
-                     "Directory.Build.props", ".runsettings")
+# Config files that decide which tests run, as git glob patterns matched in any folder. Python's conftest.py is
+# code and is compared with `ast` instead. Files whose test part cannot be isolated (vite.config.*, karma, jest)
+# count as changed on any edit.
+TEST_CONFIG_FILES = (
+    "pyproject.toml", "pytest.toml", ".pytest.toml", "pytest.ini", "setup.cfg", "tox.ini",
+    "package.json", "jest.config.*", "vitest.config.*", "vite.config.*", "vitest.workspace.*",
+    "karma.conf.*", "angular.json", "tsconfig.spec.json", "jasmine.json",
+    "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props",
+    "*.runsettings", ".runsettings", "testconfig.json", "xunit.runner.json", "global.json",
+    "*.sln", "*.slnx", "*.slnf",  # dropping a test project from a solution stops its tests
+    "src/test.ts",  # legacy Angular: require.context decides which specs load
+)
+XML_CONFIG_SUFFIXES = (".runsettings", ".props", ".targets", ".csproj", ".slnx")
+WHOLE_JSON_CONFIGS = ("tsconfig.spec.json", "jasmine.json", "testconfig.json", "xunit.runner.json", "global.json")
 # Regex fallback for languages without a parser in the standard library (JS/TS, C#).
 ASSERT_RE = re.compile(
     r"\bassert\b|\bassert\w*\s*\(|self\.assert\w+\s*\(|pytest\.(raises|approx|warns)\b|\bexpect\s*\("
-    r"|\bAssert\.\w+|\.Should\(|\.should\b|\bverify\s*\("
+    r"|\b\w*Assert\.\w+|\.Should\w*|\.should\b|\bShould\.\w+|\bverify\s*\(|\.Verify\w*\s*\("
+    r"|\.(?:DidNotReceive|Received)\w*\s*\(|\bexpectAsync\s*\(|\bexpect\.(?:assertions|hasAssertions)\b"
 )
+# A focus silently skips every OTHER test, so it is reported on its own. `fit(` must not be the tail of a name
+# (`benefit(`, `profit(`) nor a method (`model.fit(`); `.only` is flagged wherever it appears.
+FOCUS_RE = re.compile(r"(?<![\w.])(?:fit|fdescribe|ftest)\s*\(|\.only\b|\bonly\s*:\s*true\b|\[\s*['\"]only['\"]\s*\]")
 SKIP_RE = re.compile(
     r"pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.(?:skip|xfail|importorskip)\s*\(|@unittest\.skip"
-    r"|\bskipTest\s*\(|SkipTest\b|\.(?:skip|only|todo)\s*\(|\bx(?:it|describe|test)\s*\(|\[Ignore\b|\bSkip\s*="
+    r"|\bskipTest\s*\(|SkipTest\b|\.(?:skip|todo|fails)\s*\((?!\s*\d)|\.(?:skip|todo|fails)\.\w+|\.(?:skipIf|runIf)\b"
+    # `const t = test.skip;` (an alias), `test['skip'](...)`. A NUMBER is pagination, never a skip:
+    # `.skip(10)` here; `{ skip: 10, take: 5 }` and C# `Skip = 10` outside an attribute in `strip_pagination`.
+    # Any other value of `skip:` (`1`, `0x1`, `!0`, a string) is a real skip: Vitest skips on any truthy value.
+    r"|\.skip\s*(?:[;,)]|$)|\[\s*['\"](?:skip|todo|fails)['\"]\s*\]"
+    r"|\bx(?:it|describe|test|specify)\s*\(|\[Ignore\b|\bSkip(?:Unless|When)?\s*="
+    r"|\bskip\s*:\s*(?!(?:false|0|undefined|null)\b)\S"
+    # Jasmine pending(): a bare call, or a method of any object (flagged on purpose, conservative).
+    r"|\bpending\s*\("
+    r"|\bAssert\.(?:Skip\w*|Ignore\w*|Inconclusive)\b|\bSkip\.(?:If|IfNot)\s*\(|\bAssume\.\w+"
+    r"|\[(?:Explicit|Platform|OSCondition|CICondition)\b"
 )
+# Words that can switch an assertion off without touching its text (an early exit, a condition, a loop, a try, a
+# deferred block, a stop of the whole run, `expect.assertions(0)`, a category attribute). Used ONLY as a label on
+# a "TEST LINES ADDED" finding: it never decides whether lines are listed.
+BYPASS_RE = re.compile(
+    r"(?:^|[;{})])\s*(?:return|throw|goto|if|else|while|for|foreach|switch|try|catch|finally|do)\b"
+    r"|^\s*(?:#\s*(?:if|elif|else)\b|(?:async\s+)?function\b|(?:void|Task)\s+\w+\s*\()"  # directive, local function
+    r"|^\s*(?:const|let|var|Action\S*|Func\S*)\b[^=]*=\s*(?:async\s*)?(?:\([^)]*\)|\w+)\s*=>\s*\{\s*$"  # deferred block
+    r"|\bexpect\.assertions\(\s*0\s*\)|\bAssert\.Pass\b|\b(?:process\.exit|Environment\.(?:Exit|FailFast))\s*\("
+    r"|\[\s*(?:Trait|Category|TestCategory)\b", re.M)
+# What a NEW test file can do to other tests besides focusing: an assembly or namespace wide setup.
+ASSEMBLY_SETUP_RE = re.compile(r"\[\s*(?:assembly\s*:|SetUpFixture\b|AssemblyInitialize\b|AssemblyCleanup\b)")
+
 CHECK_CALL_RE = re.compile(r"(^|\.)(assert\w*|fail\w*|raises|approx|warns|expect)$")
 SKIP_CALL_RE = re.compile(r"(^|\.)(skip\w*|skipTest|xfail|importorskip)$")
 
@@ -239,7 +343,7 @@ def run_command(cmd: list[str], cwd: Path, timeout: int) -> tuple[int | None, st
         return None, f"TIMEOUT after {timeout} s"
     except OSError as exc:
         return None, f"could not start {cmd[0]!r}: {exc}"
-    return res.returncode, (res.stdout + b"\n" + res.stderr).decode(errors="replace")
+    return res.returncode, ANSI_RE.sub("", (res.stdout + b"\n" + res.stderr).decode(errors="replace"))
 
 
 def tail(text: str) -> str:
@@ -260,26 +364,72 @@ def remove_tree(path: Path, parent: Path) -> None:
 
 
 def failure_report(output: str, source_texts: list[str]) -> str:
-    """Only what a Python runner REPORTS as the failure (allow-list), minus text copied from the overlay files.
+    """Only what a runner REPORTS as the failure (allow-list), minus text copied from the overlay files.
 
-    Kept: pytest `E` detail lines, the part after ' - ' of pytest `FAILED` lines, and exception lines
-    (`XxxError: …`). Echoed source, captured stdout, headers and file names never count as the reason.
+    Kept: pytest `E` detail lines, the part after ' - ' of pytest `FAILED` lines, exception lines
+    (`XxxError: …`), compile errors (`error CS0117: …`, `error TS2339: …`) and the message block of dotnet
+    (VSTest and Microsoft.Testing.Platform), Vitest, Jasmine and Karma. Echoed source, stack traces, captured
+    stdout, headers and file names never count as the reason.
     """
-    source = {line.strip() for text in source_texts for line in text.splitlines() if line.strip()}
+    source = set()
+    for text in source_texts:
+        for line in text.splitlines():
+            line = line.strip()
+            if line:
+                source.update((line, line.rstrip(";").rstrip()))  # runners echo the expression without the `;`
     kept = []
-    for line in output.splitlines():
+    lines = output.splitlines()
+    for line in lines:
+        compile_error = COMPILE_ERROR_RE.match(line)
+        if compile_error:
+            kept.append(compile_error.group(1))
+            continue
         for pattern in FAILURE_LINE_RES:
             match = pattern.match(line)
             if match:
-                if match.group(1).strip() not in source:
-                    kept.append(match.group(1))
+                kept.append(match.group(1))
                 break
-    return "\n".join(kept)
+    for start, stop, skip in FAILURE_BLOCKS:
+        kept.extend(_block_lines(lines, start, stop, skip))
+    reasons = []
+    for line in kept:
+        line = ECHOED_EXPRESSION_RE.sub("", line)
+        text = line.strip()
+        if text and text not in source and not ECHOED_ASSERT_RE.match(text) and not TEST_IDENTITY_LINE_RE.match(text):
+            reasons.append(line)
+    return "\n".join(reasons)
+
+
+def _block_lines(lines: list[str], start: re.Pattern, stop: re.Pattern, skip: re.Pattern | None) -> list[str]:
+    """The non-blank lines between each `start` line and the next `stop` line, without repeats within a block."""
+    found: list[str] = []
+    inside = False
+    seen: set[str] = set()
+    for line in lines:
+        if inside:
+            if not stop.search(line):
+                text = line.strip()
+                if text and not (skip and skip.search(line)) and text not in seen and len(seen) < MAX_BLOCK_LINES:
+                    seen.add(text)
+                    found.append(text)
+                continue
+            inside = False
+        if start.search(line):
+            inside, seen = True, set()
+    return found
+
+
+@functools.lru_cache(maxsize=1)
+def compile_code_samples() -> tuple[str, ...]:
+    """Every compile error a code-only pattern could match (`CS0001`-`CS9999`, `TS1000`-`TS19999`), built on the
+    first call of `generic_match` and kept: not at import, so the other subcommands do not pay for it."""
+    return (*(f"error CS{n:04d}: x" for n in range(1, 10000)), *(f"error TS{n}: x" for n in range(1000, 20000)))
 
 
 def generic_match(expect: re.Pattern, test_names: list[str]) -> str | None:
     """A typical failure line or a test name that the pattern also matches, if any."""
-    for sample in (*FAILURE_SAMPLES, *test_names, *(f"FAILED tests/test_x.py::{n}" for n in test_names)):
+    samples = (*FAILURE_SAMPLES, *compile_code_samples(), *test_names, *(f"FAILED tests/test_x.py::{n}" for n in test_names))
+    for sample in samples:
         if expect.search(sample):
             return sample
     return None
@@ -290,7 +440,8 @@ def overlay_test_names(root: Path, paths: list[str]) -> list[str]:
     for raw in paths:
         src = (root / safe_relative(raw)).resolve(strict=False)
         if src.is_relative_to(root) and src.is_file():
-            names += [a or b for a, b in TEST_NAME_RE.findall(src.read_text(encoding="utf-8", errors="replace"))]
+            text = src.read_text(encoding="utf-8", errors="replace")
+            names += [a or b for a, b in TEST_NAME_RE.findall(text)]
             names += [src.name, src.stem]  # file names show up in runner headers and test ids
     return names
 
@@ -298,9 +449,14 @@ def overlay_test_names(root: Path, paths: list[str]) -> list[str]:
 def red_green_verdict(old: tuple[int | None, str], new: tuple[int | None, str], expect: re.Pattern,
                       sources: list[str]) -> str:
     old_code, old_out = old
-    new_code, _ = new
+    new_code, new_out = new
     if old_code is None or new_code is None:
         return "NOT VERIFIABLE: a run did not finish (timeout or the command could not start)"
+    for label, text in (("code before the fix", old_out), ("current code", new_out)):
+        found = NO_TESTS_RE.search(text)
+        if found and not TESTS_RAN_RE.search(text):  # exit 0 here would look green; a nonzero exit is no real red
+            return (f"NO TESTS RAN: the run on the {label} executed no tests "
+                    f"({found.group(0).strip()!r}); check the test filter or the test path")
     if old_code == 0:
         return "NOT RED: the test passes on the code before the fix, so it does not prove the fix"
     if not expect.search(failure_report(old_out, sources)):
@@ -721,12 +877,16 @@ def parse_diff(diff: str) -> list[dict[str, object]]:
     """Group a -U0 diff into hunks with removed (old line, text) and added (new line, text) entries."""
     hunks: list[dict[str, object]] = []
     path = ""
-    for line in diff.splitlines():
-        if line.startswith("--- "):
+    in_header = False  # `---` and `+++` are file headers only between `diff --git` and the first `@@`
+    for line in diff.split("\n"):  # not splitlines(): it also breaks on U+2028, \x0c, \x85… inside a content line
+        if line.startswith("diff --git "):
+            in_header = True
+        elif in_header and line.startswith("--- "):
             path = line[6:] if line.startswith("--- a/") else ""
-        elif line.startswith("+++ "):
+        elif in_header and line.startswith("+++ "):
             path = line[6:] if line.startswith("+++ b/") else path
         elif line.startswith("@@"):
+            in_header = False
             match = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
             hunks.append({"path": path, "old": int(match.group(1)) if match else 0,
                           "new": int(match.group(2)) if match else 0, "removed": [], "added": []})
@@ -738,21 +898,78 @@ def parse_diff(diff: str) -> list[dict[str, object]]:
 
 
 def regex_findings(hunks: list[dict[str, object]]) -> list[tuple[str, str, str]]:
-    """Text fallback for test code the standard library cannot parse (JS/TS, C#): every removed or changed
-    line of an existing test file is listed (conservative); assertion lines get a specific kind."""
+    """Text fallback for test code the standard library cannot parse (JS/TS, C#) in an EXISTING test file.
+
+    Every removed or changed line is listed (assertion lines get a specific kind). Every run (hunk) of ADDED lines
+    is listed ONCE as "TEST LINES ADDED", whatever it holds (blank lines included): nothing here reads comments, strings or keywords to
+    decide, because a text scan cannot tell code from a comment or a string. The labels in the detail (SKIP,
+    FOCUS, ASSERTION, ASSEMBLY SETUP, BYPASS) are hints for the person who declares the block.
+    """
     findings = []
     for hunk in hunks:
         added_texts = {t.strip() for _, t in hunk["added"]}
         replaced = any(ASSERT_RE.search(t) for _, t in hunk["added"])
         for line_no, text in hunk["removed"]:
-            if not text.strip() or text.strip() in added_texts:
+            if text.strip() and text.strip() in added_texts:  # a blank line is content (inside a multi-line string)
                 continue
             kind = ("CHANGED" if replaced else "REMOVED") if ASSERT_RE.search(text) else "TEST CODE CHANGED"
             findings.append((f"{hunk['path']}:{line_no}", kind, text.strip()))
-        for line_no, text in hunk["added"]:
-            if SKIP_RE.search(text):
-                findings.append((f"{hunk['path']}:{line_no} (new)", "SKIP ADDED", text.strip()))
+        added = hunk["added"]
+        if added:  # a blank line is content too: inside a multi-line string it changes the expected value
+            first, last = added[0][0], added[-1][0]
+            span = f"{first}-{last}" if last != first else str(first)
+            snippet = next((t.strip() for _, t in added if t.strip()), "(blank lines)")
+            labels = run_labels(chr(10).join(t for _, t in added))
+            detail = (f"[{', '.join(labels)}] " if labels else "") + snippet
+            findings.append((f"{hunk['path']}:{span} (new)", "TEST LINES ADDED", detail))
     return findings
+
+
+PAGE_WORDS_RE = re.compile(r"\b(?:take|limit|top|first)\s*:|\b(?:Take|Top)\s*=")  # a page word used as a KEY, not in a title
+JS_PAGE_SKIP_RE = re.compile(r"\bskip\s*:\s*\d+\b")
+CS_PAGE_SKIP_RE = re.compile(r"\bSkip\s*=\s*\d+")
+
+
+def strip_pagination(text: str) -> str:
+    """Remove a number given to `skip` when the line is clearly a query: `{ skip: 10, take: 5 }`, or C#
+    `Skip = 10` outside an attribute (an xUnit `Skip` is a string). `{ skip: 1 }` alone is a real Vitest skip."""
+    if PAGE_WORDS_RE.search(text):
+        text = JS_PAGE_SKIP_RE.sub(" ", text)
+    if "[" not in text:
+        text = CS_PAGE_SKIP_RE.sub(" ", text)
+    return text
+
+
+def marker_findings(where: str, text: str) -> list[tuple[str, str, str]]:
+    """A skip or a focus written on one line of JS/TS or C# test code."""
+    found = []
+    if FOCUS_RE.search(text):
+        found.append((where, "FOCUS ADDED", text.strip()))
+    if SKIP_RE.search(strip_pagination(text)):
+        found.append((where, "SKIP ADDED", text.strip()))
+    return found
+
+
+def run_labels(text: str) -> list[str]:
+    """Hints about a run of added lines (the regexes decide nothing else): what it contains that matters."""
+    labels = []
+    if SKIP_RE.search(strip_pagination(text)):
+        labels.append("SKIP")
+    if FOCUS_RE.search(text):
+        labels.append("FOCUS")
+    if ASSERT_RE.search(text):
+        labels.append("ASSERTION")
+    if ASSEMBLY_SETUP_RE.search(text):
+        labels.append("ASSEMBLY SETUP")
+    if BYPASS_RE.search(text):
+        labels.append("BYPASS")
+    return labels
+
+
+def canonical_xml(element: ET.Element) -> tuple:
+    """Tag, attributes, text and children of an XML element, ignoring layout and comments."""
+    return (element.tag, tuple(sorted(element.attrib.items())), (element.text or "").strip(),
+            tuple(canonical_xml(child) for child in element))
 
 
 def test_settings(name: str, text: str) -> dict[str, object] | None:
@@ -774,20 +991,45 @@ def test_settings(name: str, text: str) -> dict[str, object] | None:
             data = json.loads(text) if text.strip() else {}
             return {**{k: data.get(k) for k in ("jest", "vitest", "mocha", "ava")},
                     "scripts.test": data.get("scripts", {}).get("test")}
-    except (tomllib.TOMLDecodeError, configparser.Error, json.JSONDecodeError, AttributeError):
+        if base == "angular.json":  # only the `test` target of each project decides which tests run
+            projects = (json.loads(text) if text.strip() else {}).get("projects", {})
+            return {name: (project.get("architect") or project.get("targets") or {}).get("test")
+                    for name, project in projects.items()}
+        if base in WHOLE_JSON_CONFIGS or base.endswith(".slnf"):
+            return {"json": json.loads(text) if text.strip() else None}
+        if base.endswith(XML_CONFIG_SUFFIXES):  # layout and comments do not count; any element or value does
+            return {"xml": canonical_xml(ET.fromstring(text))}
+    except (tomllib.TOMLDecodeError, configparser.Error, json.JSONDecodeError, AttributeError, TypeError,
+            ET.ParseError):
         return None
     return None
 
 
+def is_judged_by_config(path: str) -> bool:
+    """True for a file `config_findings` compares (so `file_findings` must not list it a second time)."""
+    name = PurePosixPath(path).name
+    matches = any(fnmatch.fnmatchcase(path, pat) or fnmatch.fnmatchcase(path, "*/" + pat) for pat in TEST_CONFIG_FILES)
+    return (name.endswith(".csproj") and is_test_config(path)) or matches
+
+
+def is_test_config(path: str) -> bool:
+    """A .csproj counts only inside a test project; every other pattern of TEST_CONFIG_FILES always counts."""
+    if path.endswith(".csproj"):
+        return is_test_path(path) or bool(re.search(r"Tests?\.csproj$", path))
+    return True
+
+
 def config_findings(root: Path, base: str, head: str) -> list[tuple[str, str, str]]:
-    specs = [f":(glob)**/{name}" for name in TEST_CONFIG_FILES]
+    specs = [f":(glob)**/{name}" for name in (*TEST_CONFIG_FILES, "*.csproj")]
     findings = []
     for status, old_path, new_path in changed_files(root, base, head, specs):
+        if not (is_test_config(old_path) or is_test_config(new_path)):
+            continue
         old_text = "" if status == "A" else (show(root, base, old_path) or "")
         new_text = "" if status == "D" else (show(root, head, new_path) or "")
         before, after = test_settings(old_path, old_text), test_settings(new_path, new_text)
         if status == "A":
-            findings.append((new_path, "TEST CONFIG ADDED", "a new config file can change which one pytest uses"))
+            findings.append((new_path, "TEST CONFIG ADDED", "a new config file can change which tests run or how"))
         elif before is None or after is None:
             findings.append((new_path, "TEST CONFIG CHANGED", "the file changed (it is compared as a whole)"))
         elif before != after:
@@ -802,9 +1044,13 @@ def file_findings(root: Path, base: str, head: str, entry: tuple[str, str, str],
     if not (is_test_path(old_path) or is_test_path(new_path)):
         return []
     if status == "A":  # a new file: what can change how OTHER tests run
-        text = show(root, head, new_path) if new_path.endswith(".py") else None
+        text = show(root, head, new_path) if PurePosixPath(new_path).suffix in CODE_SUFFIXES else None
         if text is None:
             return []
+        if not new_path.endswith(".py"):  # JS/TS, C#: a focus in a new file still skips every other test
+            return [(f"{new_path}:{n}", kind, detail) for n, line in enumerate(text.splitlines(), 1)
+                    for _, kind, detail in marker_findings("", line)
+                    + ([("", "ASSEMBLY SETUP ADDED", line.strip())] if ASSEMBLY_SETUP_RE.search(line) else [])]
         try:
             return python_findings(new_path, None, text, base_fixtures)
         except SyntaxError:
@@ -816,6 +1062,8 @@ def file_findings(root: Path, base: str, head: str, entry: tuple[str, str, str],
     if status in "RC" and old_path != new_path:
         findings.append((f"{old_path} -> {new_path}", "TEST FILE MOVED", "a renamed test may stop being collected"))
     if not is_code:
+        if status != "D" and is_judged_by_config(new_path):
+            return findings  # config_findings reports it, ignoring layout and comments
         return findings + [(new_path, "REFERENCE CHANGED", "non-code file under tests (golden, data, snapshot)")]
     old_text, new_text = show(root, base, old_path), show(root, head, new_path)
     if old_text is None or new_text is None:
@@ -825,7 +1073,7 @@ def file_findings(root: Path, base: str, head: str, entry: tuple[str, str, str],
             return findings + python_findings(new_path, old_text, new_text, base_fixtures)
         except SyntaxError:
             pass  # fall back to the text comparison below
-    diff = git(["diff", "-U0", "--no-color", "--no-ext-diff", "-M", base, head, "--", old_path, new_path], cwd=root)
+    diff = git(["diff", "-U0", "--no-color", "--no-ext-diff", "-M", "--text", "--no-textconv", base, head, "--", old_path, new_path], cwd=root)
     return findings + regex_findings(parse_diff(diff))
 
 

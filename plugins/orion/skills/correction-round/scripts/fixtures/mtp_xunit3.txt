@@ -1,0 +1,39 @@
+Running tests from C:\src\app\bin\Debug\net10.0\Probe_xunit3.dll (net10.0|x64)
+skipped Probe.UnitTest1.Skipped
+  skipped reason
+  from C:\src\app\bin\Debug\net10.0\Probe_xunit3.dll (net10.0|x64)
+failed Probe.UnitTest1.Message_fails (13ms)
+  from C:\src\app\bin\Debug\net10.0\Probe_xunit3.dll (net10.0|x64)
+  custom message -1 != 5
+    at Probe.UnitTest1.Message_fails() in C:\src\app\UnitTest1.cs:7
+    at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+    at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+failed Probe.UnitTest1.Add_fails (4ms)
+  from C:\src\app\bin\Debug\net10.0\Probe_xunit3.dll (net10.0|x64)
+  Assert.Equal() Failure: Values differ
+  Expected: 5
+  Actual:   -1
+    at Probe.UnitTest1.Add_fails() in C:\src\app\UnitTest1.cs:5
+    at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+    at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+skipped Probe.UnitTest1.RuntimeSkip
+  runtime skip reason
+  from C:\src\app\bin\Debug\net10.0\Probe_xunit3.dll (net10.0|x64)
+failed Probe.UnitTest1.Throws_fails (0ms)
+  from C:\src\app\bin\Debug\net10.0\Probe_xunit3.dll (net10.0|x64)
+  Xunit.MicrosoftTestingPlatform.XunitException: System.InvalidOperationException : boom detail
+    at Probe.Calc.Boom() in C:\src\app\UnitTest1.cs:2
+    at Probe.UnitTest1.Throws_fails() in C:\src\app\UnitTest1.cs:6
+    at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+    at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+C:\src\app\bin\Debug\net10.0\Probe_xunit3.dll (net10.0|x64) failed with 3 error(s) (882ms)
+Exit code: 2
+  Standard output: captured stdout line
+
+Test run summary: Failed!
+  total: 6
+  failed: 3
+  succeeded: 1
+  skipped: 2
+  duration: 1s 549ms
+Test run completed with non-success exit code: 2 (see: https://aka.ms/testingplatform/exitcodes)

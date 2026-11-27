@@ -1,0 +1,43 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+C:\src\app\Test1.cs(9,41): warning MSTEST0032: Review or remove the assertion as its condition is known to be always true (https://learn.microsoft.com/dotnet/core/testing/mstest-analyzers/mstest0032) [C:\src\app\Probe_mstest.csproj]
+C:\src\app\Test1.cs(8,48): warning MSTEST0037: Use 'Assert.IsGreaterThan' instead of 'Assert.IsTrue' (https://learn.microsoft.com/dotnet/core/testing/mstest-analyzers/mstest0037) [C:\src\app\Probe_mstest.csproj]
+  Probe_mstest -> C:\src\app\bin\Debug\net10.0\Probe_mstest.dll
+Test run for C:\src\app\bin\Debug\net10.0\Probe_mstest.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+  Skipped Ignored
+  Failed Throws_fails [11 ms]
+  Error Message:
+   Test method Probe.Tests.Throws_fails threw exception:
+System.InvalidOperationException: boom detail
+  Stack Trace:
+     at Probe.Calc.Boom() in C:\src\app\Test1.cs:line 2
+   at Probe.Tests.Throws_fails() in C:\src\app\Test1.cs:line 7
+   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+
+  Failed Message_fails [12 ms]
+  Error Message:
+   Assert.IsTrue failed. 'condition' expression: 'Calc.Add(2,3) > 0'. custom message -1 != 5
+  Stack Trace:
+     at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.ThrowAssertIsTrueFailed(String message) in /_/src/TestFramework/TestFramework/Assertions/Assert.IsTrue.cs:line 161
+   at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.IsTrue(Nullable`1 condition, String message, String conditionExpression) in /_/src/TestFramework/TestFramework/Assertions/Assert.IsTrue.cs:line 153
+   at Probe.Tests.Message_fails() in C:\src\app\Test1.cs:line 8
+   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Failed Add_fails [12 ms]
+  Error Message:
+   Assert.AreEqual failed. Expected:<5>. Actual:<-1>. 'expected' expression: '5', 'actual' expression: 'Calc.Add(2, 3)'.
+  Stack Trace:
+     at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.ThrowAssertAreEqualFailed(Object expected, Object actual, String userMessage) in /_/src/TestFramework/TestFramework/Assertions/Assert.AreEqual.cs:line 665
+   at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.AreEqual[T](T expected, T actual, IEqualityComparer`1 comparer, String message, String expectedExpression, String actualExpression) in /_/src/TestFramework/TestFramework/Assertions/Assert.AreEqual.cs:line 492
+   at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.AreEqual[T](T expected, T actual, String message, String expectedExpression, String actualExpression) in /_/src/TestFramework/TestFramework/Assertions/Assert.AreEqual.cs:line 405
+   at Probe.Tests.Add_fails() in C:\src\app\Test1.cs:line 6
+   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Standard Output Messages:
+ captured stdout line
+
+
+
+Failed!  - Failed:     3, Passed:     1, Skipped:     1, Total:     5, Duration: 35 ms - Probe_mstest.dll (net10.0)

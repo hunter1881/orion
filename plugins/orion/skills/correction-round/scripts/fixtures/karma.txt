@@ -1,0 +1,28 @@
+26 11 2026 13:09:33.466:INFO [karma-server]: Karma v6.4.4 server started at http://localhost:9876/
+26 11 2026 13:09:33.468:INFO [launcher]: Launching browsers CH with concurrency unlimited
+26 11 2026 13:09:33.472:INFO [launcher]: Starting browser ChromeHeadless
+26 11 2026 13:09:35.234:INFO [Chrome Headless 157.0.0.0 (Windows 10)]: Connected on socket B5pQ7vrgEWrDz03hAAAA with id 6383280
+Chrome Headless 157.0.0.0 (Windows 10): Executed 0 of 5 SUCCESS (0 secs / 0 secs)
+Chrome Headless 157.0.0.0 (Windows 10) calc message fails FAILED
+	custom message -1 != 5: Expected false to be true.
+	    at <Jasmine>
+	    at UserContext.<anonymous> (calc.spec.js:4:90)
+	    at <Jasmine>
+Chrome Headless 157.0.0.0 (Windows 10): Executed 1 of 5 (1 FAILED) (0 secs / 0.002 secs)
+Chrome Headless 157.0.0.0 (Windows 10) calc throws fails FAILED
+	TypeError: boom detail
+	    at boom (calc.js:2:24)
+	    at UserContext.<anonymous> (calc.spec.js:3:30)
+	    at <Jasmine>
+Chrome Headless 157.0.0.0 (Windows 10): Executed 2 of 5 (2 FAILED) (0 secs / 0.002 secs)
+LOG: 'captured stdout line'
+Chrome Headless 157.0.0.0 (Windows 10): Executed 2 of 5 (2 FAILED) (0 secs / 0.002 secs)
+Chrome Headless 157.0.0.0 (Windows 10) calc add fails FAILED
+	Expected -1 to be 5.
+	    at <Jasmine>
+	    at UserContext.<anonymous> (calc.spec.js:2:81)
+	    at <Jasmine>
+Chrome Headless 157.0.0.0 (Windows 10): Executed 3 of 5 (3 FAILED) (0 secs / 0.002 secs)
+Chrome Headless 157.0.0.0 (Windows 10): Executed 4 of 5 (3 FAILED) (skipped 1) (0 secs / 0.002 secs)
+Chrome Headless 157.0.0.0 (Windows 10): Executed 4 of 5 (3 FAILED) (skipped 1) (0.004 secs / 0.002 secs)
+TOTAL: 3 FAILED, 1 SUCCESS
