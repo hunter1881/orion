@@ -14,8 +14,9 @@ What it reports (stdout, added to the session context; nothing when there is not
      agent id is not in the agent column. Tracking start = the earliest date of a row that has an agent id.
   2. Approval rows (from the tracking start, or from the first dated row when no row has an agent id) whose
      defects_after_approval is empty. Empty means "not checked yet"; 0 means "checked, none found".
-  3. Rows whose role, level or verdict is outside the fixed sets.
+  3. Rows whose role, level or verdict is outside the fixed sets (an empty level or verdict is not invalid: it is item 5).
   4. Rows whose date is not ISO (YYYY-MM-DD), as one line, because they are skipped by the other checks.
+  5. Hook-written rows (with an agent id) whose level or verdict is still empty, listed once by agent id.
 It never blocks and never prints an error: any failure exits 0 with no output, because it is a reminder.
 """
 import csv
@@ -34,6 +35,7 @@ FIELDS = ('date', 'stage', 'round', 'role', 'level', 'verdict', 'defects_after_a
 TRACKED_TYPES = set(rounds_log.ROLE_BY_TYPE)
 APPROVAL_PREFIX = 'approv'
 MAX_LISTED = 12
+WAITING_COLUMNS = ('level', 'verdict')  # set by `orion-round` after the hook wrote the row
 FIXED_VALUES = {
     'role': {'worker', 'reviewer', 'orchestrator', 'visual-reviewer', 'user'},
     'level': {'low', 'medium', 'high'},
@@ -119,10 +121,20 @@ def off_values(rows):
     for r in rows:
         if not r['day']:
             continue
-        bad = [f"{c} {r[c]!r}" for c, allowed in FIXED_VALUES.items() if r[c] not in allowed]
+        hook_row = bool(AGENT_ID.fullmatch(r['agent']))
+        # Empty is "not labeled yet" only for the judgment columns of a hook-written row (see waiting_labels);
+        # an empty role, or any empty value on a hand row, stays invalid.
+        bad = [f"{c} {r[c]!r}" for c, allowed in FIXED_VALUES.items()
+               if r[c] not in allowed and not (not r[c] and hook_row and c in WAITING_COLUMNS)]
         if bad:
             found.append(f"{r['date']} {r['stage']} {r['round']}: {', '.join(bad)}")
     return found
+
+
+def waiting_labels(rows):
+    """Agent ids of hook-written rows whose level or verdict `orion-round` has not set yet."""
+    return [r['agent'] for r in rows if r['day'] and AGENT_ID.fullmatch(r['agent'])
+            and (not r['level'] or not r['verdict'])]
 
 
 def report(project_dir: Path, transcripts_dir: Path) -> list:
@@ -137,22 +149,30 @@ def report(project_dir: Path, transcripts_dir: Path) -> list:
     missing, start = missing_agents(rows, transcripts_dir, tracked_types(project_dir))
     unchecked = unchecked_approvals(rows, start)
     off = off_values(rows)
+    waiting = waiting_labels(rows)
     bad_dates = [f"{r['date'] or '(empty)'} {r['stage']} {r['round']}" for r in rows
                  if not r['day'] and any(v for k, v in r.items() if k != 'day')]
     lines = []
     if missing:
         lines.append(f'Rounds log: {len(missing)} finished agent round(s) have no row in {name} '
-                     '(add one per round, with its id in the agent column):')
+                     '(the rounds_log hook writes one when an agent finishes, so it did not run for these: check that '
+                     'Python 3.11+ is on PATH and the hooks are enabled. `orion-round` only edits rows that exist, '
+                     'so these rounds stay unlogged; fix the hooks so later rounds are recorded):')
         lines += [f'  - {m}' for m in missing[:MAX_LISTED]]
     if unchecked:
         lines.append(f'Rounds log: {len(unchecked)} approval(s) with defects_after_approval empty. When a later stage, '
-                     'a visual gate or the user finds a defect in an approved stage, add it to that approval row; '
+                     'a visual gate or the user finds a defect in an approved stage, record it with '
+                     '`orion-round --set-defects <agent-id> N`; '
                      'write 0 once the next stage in the same area closes with none:')
         lines += [f'  - {u}' for u in unchecked[:MAX_LISTED]]
     if off:
         allowed = '; '.join(f"{c}: {', '.join(sorted(v))}" for c, v in FIXED_VALUES.items())
         lines.append(f'Rounds log: {len(off)} row(s) use values outside the fixed sets ({allowed}). Fix them in {name}:')
         lines += [f'  - {o}' for o in off[:MAX_LISTED]]
+    if waiting:
+        shown = ', '.join(waiting[:MAX_LISTED]) + (f' (+{len(waiting) - MAX_LISTED} more)' if len(waiting) > MAX_LISTED else '')
+        lines.append(f'Rounds log: {len(waiting)} row(s) in {name} still wait for their labels. For each, run '
+                     f'`orion-round <agent-id> --stage ... --round ... --level ... --verdict ...`: {shown}')
     if bad_dates:
         lines.append(f'Rounds log: {len(bad_dates)} row(s) in {name} have a date that is not YYYY-MM-DD, '
                      'so the checks above skip them:')

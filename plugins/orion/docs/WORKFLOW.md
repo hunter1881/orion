@@ -59,7 +59,7 @@ sequenceDiagram
 flowchart LR
     subgraph Blocks
       G1[split_task_gate<br/>worker brief without a Task line]
-      G2[reviewer_write_gate<br/>reviewer editing project code]
+      G2[reviewer_write_gate<br/>reviewer, researcher or QA writing outside its folders]
     end
     subgraph Reminds or measures
       H1[session_start<br/>process summary]

@@ -1449,5 +1449,14 @@ class AssertDiffDotnetAndJsTests(RepoCase):
         self.assertEqual(code, 0, out)
 
 
+class OldPythonTest(unittest.TestCase):
+    def test_python_older_than_3_11_stops_with_a_clear_message(self):
+        code = ("import runpy, sys; sys.version_info = (3, 10, 0, 'final', 0); "
+                f"runpy.run_path({str(Path(rg.__file__))!r}, run_name='not_main')")
+        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("round_guard.py needs Python 3.11 or newer", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
