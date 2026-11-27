@@ -14,6 +14,7 @@ CORE = """The orion plugin is active in this project. Its process for product co
 - Code or data that touches files, paths or external input starts with a threat table (skill orion:threat-analysis).
 - Medium or High work starts with a plan agreed with the user (skill orion:clarify-plan, asked in the main conversation).
 - A new feature, rule or design at Medium or High starts with a References note before code (skill orion:research: context7 only for library docs, the web only from its curated list).
+- Tests: a worker runs only its new tests and the touched area's fast tests; the orchestrator runs the full suite once per batch and every heavy run, one at a time; a brief never asks a worker or reviewer for the full suite, a slow tier or hand-made mutants (skill orion:risk-levels, Which tests to run).
 - A hook enforces task splitting: a software-engineer launch needs a "Task: N of M" or "Task: single, estimate: <F> files, <M> min, reason: ..." line."""
 
 
