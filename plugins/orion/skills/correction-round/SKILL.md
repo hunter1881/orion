@@ -66,6 +66,7 @@ Exit codes: `0` passes, `1` the lock fails, `2` not verifiable or incorrect use.
 - A "not verifiable" red is presented as verified.
 - `verify` fails and the change is not the reviewer's.
 - `assert-diff` lists something undeclared, or declared without a technical justification showing that the behavior is still covered.
+- **Code bent to slip past a check** (decision 2026-11-27): splitting or encoding a word, renaming, or moving code so that a test, a sealed attack or a hook stops seeing it. When a legitimate change no longer fits a check, the worker says so in its report and proposes a better check (the reviewer reseals it); it never hides the change from the check. Seen 2026-11-27: a printed `taskkill` command written as `"task" + "kill"` to pass a word scan; the fix was a check on kill calls, not words.
 
 ## Commands
 ```
