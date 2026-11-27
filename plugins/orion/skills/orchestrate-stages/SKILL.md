@@ -22,7 +22,7 @@ The subagent does not see the conversation, so the assignment carries everything
 6. limits: what not to touch, what was already ruled out, what the user decides;
 7. an effort budget proportional to the task;
    - **Keep it short (decision 2026-11-16):** the subagent already loads CLAUDE.md, the state file and the rules. Point to files instead of retelling them, and ask for a report of at most ~30 lines with numbers and paths (detail goes to a file).
-8. the **risk level** (high, medium or low) and the trigger that activated it, according to the skill `orion:risk-levels`. At low level no reviewer is launched: the orchestrator reads the diff and runs lint and tests of the area.
+8. the **risk level** (high, medium or low) and the trigger that activated it, according to the skill `orion:risk-levels`. Written as one line `Risk: <High|Medium|Low> (trigger: <why>)`, plus one line `Tests: <scope>` naming the tests this agent runs (its new tests and the touched area; for a reviewer, fast tests and its attacks) and any never-skip set. The plugin hook `split_task_gate.py` denies a `software-engineer` or `architecture-reviewer` launch without both lines, and one whose `Tests:` line asks for the full suite, a test listed in `heavy_tests`, or hand-made mutants (for those three only, a line `Tests-override: <reason>` says the heavy run is on purpose; it is logged). Only the Tests line is read, so findings and context in the brief may mention a heavy run freely. At low level no reviewer is launched: the orchestrator reads the diff and runs lint and tests of the area.
 
 **If the task deletes, moves or protects data, or receives paths**, the first assignment asks to follow the skill `orion:threat-analysis` and deliver its table. At High the reviewer attacks all the rows in the first pass; at Medium it attacks only the rows the worker's tests do not cover. Lesson of 2026-11-12: without that, a phase went back and forth 6 times, one finding of the same family per round.
 
@@ -101,6 +101,7 @@ A worktree is a separate copy of the repository, on its own branch. The orchestr
 |---|---|
 | A single code task at a time, or in parallel only what does not touch code | **Direct branch** (the usual one) |
 | 2 or more code tasks in parallel that touch different files | **One worktree per task** (`isolation: "worktree"` of the agent) |
+| A stage branch must be the base (later tasks build on earlier ones not yet in the default branch) | A worktree the orchestrator creates on that branch (`git worktree add`); the native isolation branches from the default branch |
 | A worker fixes while another reviewer measures something else | **Worktree** for the worker |
 | Experiment that may be discarded | **Worktree**: it is deleted without touching the branch |
 | Several tasks on the **same file** | **In order**, direct branch or a single worktree. In parallel they collide when merging |

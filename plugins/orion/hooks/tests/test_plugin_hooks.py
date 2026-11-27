@@ -185,7 +185,7 @@ def test_gate_junction_inside_project_to_src_is_blocked(tmp_path):
 @pytest.mark.parametrize('agent', ['software-engineer', 'orion:software-engineer'])
 def test_split_gate_blocks_namespaced_and_bare(agent):
     blocked = run(HOOKS / 'split_task_gate.py', {'tool_name': 'Agent', 'tool_input': {'subagent_type': agent, 'prompt': 'do it'}})
-    ok = run(HOOKS / 'split_task_gate.py', {'tool_name': 'Agent', 'tool_input': {'subagent_type': agent, 'prompt': 'Task: 1 of 3\ndo it'}})
+    ok = run(HOOKS / 'split_task_gate.py', {'tool_name': 'Agent', 'tool_input': {'subagent_type': agent, 'prompt': 'Task: 1 of 3\nRisk: Low (trigger: docs)\nTests: area\ndo it'}})
     assert blocked[0] == 2 and ok[0] == 0
 
 
@@ -281,8 +281,14 @@ def test_every_hook_has_a_timeout_and_goes_through_the_launcher_by_name():
 def test_pretooluse_hooks_never_block_when_they_fail():
     """Without Git Bash a failing PreToolUse hook blocks the tool call unless onFailure is continue (hooks docs)."""
     entries = [h for e in hooks_json()['PreToolUse'] for h in e['hooks']]
-    assert len(entries) == 2
+    assert len(entries) == 3  # split_task_gate, research_source_gate, reviewer_write_gate
     assert all(h.get('onFailure') == 'continue' for h in entries), 'PreToolUse hook without onFailure continue'
+
+
+def test_hooks_keep_the_shell_form_not_the_exec_form():
+    """Exec form (`args`) cannot run the .cmd launcher and has no per-platform command (README, 2026-11-27 measurements)."""
+    for h in all_hook_entries():
+        assert 'args' not in h and h['command'].startswith('cd "${CLAUDE_PLUGIN_ROOT}/hooks"; ./run-hook.cmd ')
 
 
 def test_existing_timeouts_are_kept():

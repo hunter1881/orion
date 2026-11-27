@@ -7,15 +7,11 @@ every request. Phrased as facts, per the hooks docs (imperative "system" phrasin
 import json
 import sys
 
-CORE = """The orion plugin is active in this project. Its process for product code:
-- Every change to product code gets a risk level first (skill orion:risk-levels). High: changed logic that deletes, moves or protects existing data or evidence; secrets or authentication; persistence that writes, migrates or deletes existing data, caches and their keys, concurrency (even in new code); spending; publishing. Medium: any other behavior change, including new code with no users. Low: docs, comments, names, new tests only.
-- Medium and High changes are built by a orion:software-engineer worker and reviewed by an independent orion:architecture-reviewer before the stage is approved (skill orion:orchestrate-stages). Low changes are done directly with the area's tests.
-- Fixes of blocking or major findings follow skill orion:correction-round (snapshot, red-green, sealed attacks).
-- Code or data that touches files, paths or external input starts with a threat table (skill orion:threat-analysis).
-- Medium or High work starts with a plan agreed with the user (skill orion:clarify-plan, asked in the main conversation).
-- A new feature, rule or design at Medium or High starts with a References note before code (skill orion:research: context7 only for library docs, the web only from its curated list).
-- Tests: a worker runs only its new tests and the touched area's fast tests; the orchestrator runs the full suite once per batch and every heavy run, one at a time; a brief never asks a worker or reviewer for the full suite, a slow tier or hand-made mutants (skill orion:risk-levels, Which tests to run).
-- A hook enforces task splitting: a software-engineer launch needs a "Task: N of M" or "Task: single, estimate: <F> files, <M> min, reason: ..." line."""
+CORE = """The orion plugin is active. For any change to product code:
+- Set a risk level first (skill orion:risk-levels). High: logic that deletes, moves or protects existing data; secrets or authentication; persistence that changes existing data, caches, concurrency; spending; publishing. Medium: any other behavior change. Low: docs, names, new tests only.
+- Medium and High: plan with the user first (skill orion:clarify-plan), research a new design (skill orion:research), build with orion:software-engineer, review with orion:architecture-reviewer (skill orion:orchestrate-stages); fixes follow skill orion:correction-round.
+- Every worker and reviewer brief carries "Risk: <level> (trigger: ...)" and "Tests: <scope>"; a worker brief also carries "Task: N of M" or "Task: single, estimate: <F> files, <M> min, reason: ...". A hook refuses a brief without them, or one whose Tests line asks for the full suite, a project heavy test or hand-made mutants (for those three only, the escape is a line "Tests-override: <reason>"; missing lines have no escape).
+- Workers run only their new tests and the touched area; the orchestrator runs the full suite once per batch and every heavy run, one at a time."""
 
 
 def main():
