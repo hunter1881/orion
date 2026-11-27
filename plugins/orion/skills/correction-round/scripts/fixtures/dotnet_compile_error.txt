@@ -1,0 +1,3 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+C:\src\app\UnitTest1.cs(8,40): error CS0117: 'Calc' does not contain a definition for 'Missing' [C:\src\app\Probe_xunit.csproj]

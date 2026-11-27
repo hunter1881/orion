@@ -1,0 +1,58 @@
+C:\src\app\Test1.cs(8,48): warning MSTEST0037: Use 'Assert.IsGreaterThan' instead of 'Assert.IsTrue' (https://learn.microsoft.com/dotnet/core/testing/mstest-analyzers/mstest0037) [C:\src\app\Probe_mtp.csproj]
+C:\src\app\Test1.cs(9,41): warning MSTEST0032: Review or remove the assertion as its condition is known to be always true (https://learn.microsoft.com/dotnet/core/testing/mstest-analyzers/mstest0032) [C:\src\app\Probe_mtp.csproj]
+Running tests from C:\src\app\bin\Debug\net10.0\Probe_mtp.dll (net10.0|x64)
+skipped Ignored
+  ignored reason
+  from C:\src\app\bin\Debug\net10.0\Probe_mtp.dll (net10.0|x64)
+failed Message_fails (20ms)
+  Assert.IsTrue failed. 'condition' expression: 'Calc.Add(2,3) > 0'. custom message -1 != 5
+  from C:\src\app\bin\Debug\net10.0\Probe_mtp.dll (net10.0|x64)
+  Assert.IsTrue failed. 'condition' expression: 'Calc.Add(2,3) > 0'. custom message -1 != 5
+    at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.ThrowAssertIsTrueFailed(String message) in /_/src/TestFramework/TestFramework/Assertions/Assert.IsTrue.cs:161
+    at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.IsTrue(Nullable`1 condition, String message, String conditionExpression) in /_/src/TestFramework/TestFramework/Assertions/Assert.IsTrue.cs:153
+    at Probe.Tests.Message_fails() in C:\src\app\Test1.cs:8
+    at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+    at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+failed Throws_fails (20ms)
+  Test method Probe.Tests.Throws_fails threw exception:
+System.InvalidOperationException: boom detail
+  from C:\src\app\bin\Debug\net10.0\Probe_mtp.dll (net10.0|x64)
+  Test method Probe.Tests.Throws_fails threw exception:
+  System.InvalidOperationException: boom detail
+    at Probe.Calc.Boom() in C:\src\app\Test1.cs:2
+    at Probe.Tests.Throws_fails() in C:\src\app\Test1.cs:7
+    at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+    at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+    
+failed Add_fails (20ms)
+  Assert.AreEqual failed. Expected:<5>. Actual:<-1>. 'expected' expression: '5', 'actual' expression: 'Calc.Add(2, 3)'.
+  from C:\src\app\bin\Debug\net10.0\Probe_mtp.dll (net10.0|x64)
+  Assert.AreEqual failed. Expected:<5>. Actual:<-1>. 'expected' expression: '5', 'actual' expression: 'Calc.Add(2, 3)'.
+    at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.ThrowAssertAreEqualFailed(Object expected, Object actual, String userMessage) in /_/src/TestFramework/TestFramework/Assertions/Assert.AreEqual.cs:665
+    at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.AreEqual[T](T expected, T actual, IEqualityComparer`1 comparer, String message, String expectedExpression, String actualExpression) in /_/src/TestFramework/TestFramework/Assertions/Assert.AreEqual.cs:492
+    at Microsoft.VisualStudio.TestTools.UnitTesting.Assert.AreEqual[T](T expected, T actual, String message, String expectedExpression, String actualExpression) in /_/src/TestFramework/TestFramework/Assertions/Assert.AreEqual.cs:405
+    at Probe.Tests.Add_fails() in C:\src\app\Test1.cs:6
+    at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+    at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Standard output
+    captured stdout line
+    
+  Error output
+C:\src\app\bin\Debug\net10.0\Probe_mtp.dll (net10.0|x64) failed with 3 error(s) (677ms)
+Exit code: 2
+  Standard output: MSTest v4.0.2 (UTC 11/11/2025) [win-x64 - .NET 10.0.5]
+  Telemetry
+  ---------
+  Microsoft Testing Platform collects usage data in order to help us improve your experience. The data is collected by Microsoft and are not shared with anyone.
+  You can opt-out of telemetry by setting the TESTINGPLATFORM_TELEMETRY_OPTOUT or DOTNET_CLI_TELEMETRY_OPTOUT environment variable to '1' or 'true' using your favorite shell.
+  
+  Read more about Microsoft Testing Platform telemetry: https://aka.ms/testingplatform/telemetry
+  Test Parallelization enabled for C:\src\app\bin\Debug\net10.0\Probe_mtp.dll (Workers: 16, Scope: MethodLevel)
+
+Test run summary: Failed!
+  total: 5
+  failed: 3
+  succeeded: 1
+  skipped: 1
+  duration: 1s 232ms
+Test run completed with non-success exit code: 2 (see: https://aka.ms/testingplatform/exitcodes)

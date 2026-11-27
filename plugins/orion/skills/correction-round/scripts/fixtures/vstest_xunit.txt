@@ -1,0 +1,36 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  Probe_xunit -> C:\src\app\bin\Debug\net10.0\Probe_xunit.dll
+Test run for C:\src\app\bin\Debug\net10.0\Probe_xunit.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:00.19]     Probe.UnitTest1.Add_fails [FAIL]
+[xUnit.net 00:00:00.20]     Probe.UnitTest1.Message_fails [FAIL]
+[xUnit.net 00:00:00.20]     Probe.UnitTest1.Throws_fails [FAIL]
+[xUnit.net 00:00:00.21]     Probe.UnitTest1.Skipped [SKIP]
+  Failed Probe.UnitTest1.Add_fails [8 ms]
+  Error Message:
+   Assert.Equal() Failure: Values differ
+Expected: 5
+Actual:   -1
+  Stack Trace:
+     at Probe.UnitTest1.Add_fails() in C:\src\app\UnitTest1.cs:line 5
+   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Failed Probe.UnitTest1.Message_fails [< 1 ms]
+  Error Message:
+   custom message -1 != 5
+  Stack Trace:
+     at Probe.UnitTest1.Message_fails() in C:\src\app\UnitTest1.cs:line 7
+   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Failed Probe.UnitTest1.Throws_fails [< 1 ms]
+  Error Message:
+   System.InvalidOperationException : boom detail
+  Stack Trace:
+     at Probe.Calc.Boom() in C:\src\app\UnitTest1.cs:line 2
+   at Probe.UnitTest1.Throws_fails() in C:\src\app\UnitTest1.cs:line 6
+   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Skipped Probe.UnitTest1.Skipped [1 ms]
+
+Failed!  - Failed:     3, Passed:     1, Skipped:     1, Total:     5, Duration: 40 ms - Probe_xunit.dll (net10.0)

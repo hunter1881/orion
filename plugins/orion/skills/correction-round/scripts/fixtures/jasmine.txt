@@ -1,0 +1,35 @@
+Started
+captured stdout line
+FFF.*
+
+Failures:
+1) calc add fails
+  Message:
+    Expected -1 to be 5.
+  Stack:
+        at <Jasmine>
+        at UserContext.<anonymous> (file:///src/app/spec/calc.spec.mjs:3:81)
+        at <Jasmine>
+
+2) calc throws fails
+  Message:
+    TypeError: boom detail
+  Stack:
+        at boom (file:///src/app/calc.mjs:2:31)
+        at UserContext.<anonymous> (file:///src/app/spec/calc.spec.mjs:4:30)
+        at <Jasmine>
+
+3) calc message fails
+  Message:
+    custom message -1 != 5: Expected false to be true.
+  Stack:
+        at <Jasmine>
+        at UserContext.<anonymous> (file:///src/app/spec/calc.spec.mjs:5:90)
+        at <Jasmine>
+Pending:
+
+1) calc skipped
+  Temporarily disabled with xit
+
+5 specs, 3 failures, 1 pending spec
+Finished in 0.005 seconds
