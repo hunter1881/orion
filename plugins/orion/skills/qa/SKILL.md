@@ -21,7 +21,8 @@ description: "Method for an independent QA pass on a built and reviewed stage: o
 
 ## Flow
 **0. Preflight.** Stop and report (do not improvise) if any fails:
-- the Playwright tools exist (`browser_navigate`, `browser_console_messages`); if not, report the install command (see the agent);
+- **Project rules first:** read the project's `CLAUDE.md`, `.claude/rules/` and its test conventions (test framework and folders, locator style, test data, environments, accessibility or security standards, report location). Where the project defines a rule or a standard, follow the project's; this skill fills only what the project leaves open. If a project rule conflicts with a safety rule below (production, secrets), stop and report it: never resolve that conflict alone.
+- **Use the Playwright server that is already installed**, at any scope (project `.mcp.json`, local, or user/global): the tools are present if `browser_navigate` and `browser_console_messages` exist. Never install, remove or reconfigure an MCP server. If the tools are missing, report the install command (see the agent). If they exist but a capability is missing, say which and what it costs, and continue without it: no `browser_set_storage_state` (server started without `--caps=storage`) means no saved login, so log in through the UI with the test account named in the brief or list the logged-in checks as not tested; a server without `--isolated` keeps a browser profile on disk, so "reproduce from a clean state" needs a fresh context (close the browser first) and the report says so;
 - the app answers on an allowed origin; the target is **not production** (banner, real data); test data exists or is created;
 - the evidence folder exists: `.tmp/qa/<date>-<topic>/`.
 
