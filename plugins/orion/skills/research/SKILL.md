@@ -41,5 +41,8 @@ Note: a wildcard rule such as `*.example.com` does not cover `example.com` itsel
 - **Often blocked to automated fetch:** iso.org (403); dl.acm.org and ieeexplore.ieee.org often; for package pages prefer the tools (`npm view`, `dotnet package search`, `pip index versions`).
 - **Avoid by default:** content farms and SEO tutorial sites, AI-generated aggregator pages, unattributed "top 10" lists, vendor blogs judging their own product.
 
+## Who does the research
+- The orchestrator delegates a research question to the `orion:researcher` agent: it has only context7, web fetch and search, read tools and write access for its note (no shell, so no `curl`), preloads this skill, and returns a "Domains needed" list instead of fetching unlisted sites, because a subagent cannot ask the user. The orchestrator asks the user about those domains.
+
 ## Enforcement (honest limit)
 Today this rule is followed by the agents, not enforced by a tool. Claude Code fetches some documentation domains without asking, auto mode skips prompts, and `curl` in a shell bypasses web-fetch rules. A project that wants hard enforcement adds permission rules to its `.claude/settings.json` (`WebFetch(domain:<host>)` in `allow` for the list; the default prompt covers the rest outside auto mode). A plugin hook that asks before unlisted domains is a planned option.
