@@ -1,4 +1,6 @@
-"""orion-mutate: mutation testing of only the Python lines changed since a git ref (standard library only).
+"""orion-mutate: mutation testing of only the lines changed since a git ref (standard library only).
+Python is mutated by this file; C# by Stryker.NET and JavaScript/TypeScript by StrykerJS (orion_mutate_stryker.py,
+see "Other languages" below). One command, one summary line per language.
 
   orion-mutate --base <git ref> [--per-line N] [--max-mutants M] [--jobs N] [--timeout-factor F]
                [--min-timeout S] [--test-command "..."] [--json out.json] [--paths GLOB ...]
@@ -9,7 +11,7 @@ mutants per line (default 2, or `mutants_per_line` in .claude/orion.json), choos
 comparison, boolean, arithmetic sign, constant boundary, return value, negated if, removed call statement.
 A review is capped at --max-mutants (default 30, or `mutate_max` in .claude/orion.json): the candidates are taken by
 operator priority (every operator present keeps at least one place, two if room allows), spread over the files and lines (round-robin), and the number skipped by the cap is printed.
-Mutants run in parallel, --jobs N at a time (default: CPUs - 1, or `mutate_jobs`); every job has its own
+Mutants run in parallel, --jobs N at a time (default: half the CPUs, or `mutate_jobs`); every job has its own
 disposable copy of the whole project on disk (the extra copies are made from the first one), so two mutants never
 share a file. Use --jobs 1 when the tests share state outside the copy (a fixed port, a file, a database). The
 mutant timeout comes from one unloaded baseline run, so after the parallel phase each mutant that timed out is run
@@ -28,9 +30,19 @@ Accepted residuals, caught but not prevented (exit 2, the files are named, after
 normal run of the project's own suite): a namespace package that nothing can resolve by name, an import hook
 registered by the project's conftest.py, and a pytest plugin loaded through `-p` or `addopts`.
 
+Other languages (`.cs`: Stryker.NET, `dotnet stryker`; `.js .jsx .mjs .cjs .ts .tsx .vue`: StrykerJS, Vitest first):
+a change set with several languages runs each engine, one after the other, and the exit code is the highest of them.
+The tools are never installed by orion-mutate: when one is missing it exits 2 and says how to install it locally.
+They run in the same kind of disposable copy (node_modules is linked into it, not copied). They have no max-mutants
+option, so the cap limits the changed lines passed (ceil(max_mutants / per_line) per language) and --engine-timeout
+kills a run that takes too long. Counting and the cap are explained at the top of orion_mutate_stryker.py:
+NoCoverage counts as survived (its line is marked [no coverage]); CompileError, RuntimeError and Ignored are not
+killed by a test and are printed on one separate line.
+
 Output: `mutants=N killed=K survived=S timeout=T seconds=X` (killed includes timeouts: a mutant that hangs the tests
 is detected, after a re-run alone), then one line per survivor: `file:line operator before -> after`.
-Exit codes: 0 finished (survivors do not change it) or nothing to mutate, 1 red baseline, 2 invalid use or no git.
+Exit codes: 0 finished (survivors do not change it) or nothing to mutate, 1 red baseline, 2 invalid use, no git, or an
+environment problem (a missing tool or runtime, an unsupported runner, a hung or crashed tool).
 """
 import argparse
 import ast
@@ -50,6 +62,9 @@ import time
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script folder; this one is the plugin's own
+import orion_mutate_stryker as stryker  # noqa: E402
+
 DEFAULT_PER_LINE = 2
 DEFAULT_MAX_MUTANTS = 30
 MAX_JOBS = 64
@@ -63,8 +78,8 @@ SNIPPET_MAX = 60
 OPERATORS = ('comparison', 'boolean', 'arithmetic', 'constant', 'return', 'negate-if', 'remove-call')
 PRIORITY = {name: i for i, name in enumerate(OPERATORS)}
 OPERATOR_FLOOR = 2  # places every operator present gets in the cap before priority fills the rest
-# Source extensions of other languages: reported as unsupported (documentation, data and config are ignored).
-OTHER_CODE_SUFFIXES = {'.js', '.jsx', '.ts', '.tsx', '.cs', '.java', '.go', '.rs', '.rb', '.php', '.c', '.cc', '.cpp',
+# Source extensions of languages with no engine: reported as unsupported (documentation, data and config are ignored).
+OTHER_CODE_SUFFIXES = {'.java', '.go', '.rs', '.rb', '.php', '.c', '.cc', '.cpp',
                        '.h', '.hpp', '.kt', '.swift', '.scala', '.sh', '.ps1'}
 ARID_CALL_NAMES = {'print', 'logging', 'logger', 'log', 'warnings'}
 SKIP_DIRS = {'__pycache__', '.git', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
@@ -740,15 +755,15 @@ def read_settings(root):
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(prog='orion-mutate', description='Mutation testing of the Python lines changed '
-                                     'since a git ref.')
+    parser = argparse.ArgumentParser(prog='orion-mutate', description='Mutation testing of the lines changed since a '
+                                     'git ref: Python (built in), C# (Stryker.NET), JavaScript/TypeScript (StrykerJS).')
     parser.add_argument('--base', required=True, help='git ref to diff against (e.g. refs/rounds/stage-r1)')
     parser.add_argument('--per-line', type=int, default=None, help='max mutants per line (default 2, or '
                         '`mutants_per_line` in .claude/orion.json)')
     parser.add_argument('--max-mutants', type=int, default=None, help='total cap of mutants in this review (default 30, '
                         'or `mutate_max` in .claude/orion.json); the rest is reported as skipped')
     parser.add_argument('--jobs', type=int, default=None, help='mutants tested at the same time; each job is one full copy of '
-                        'the project on disk (default: CPUs - 1, at least 1, or `mutate_jobs` in .claude/orion.json). '
+                        'the project on disk (default: half the CPUs, at least 1, or `mutate_jobs` in .claude/orion.json). '
                         'Use --jobs 1 when the tests share outside state (a fixed port, a file, a database) or have their own '
                         'time limits (pytest-timeout, timing asserts): only timeouts are re-run alone, other failures under load count as killed')
     parser.add_argument('--timeout-factor', type=float, default=DEFAULT_TIMEOUT_FACTOR,
@@ -759,11 +774,18 @@ def parse_args(argv):
     parser.add_argument('--json', dest='json_out', default=None, help='also write the result as JSON')
     parser.add_argument('--workdir', default=None, help='existing folder that holds the disposable copy (default: the '
                         'system temp folder, or `mutate_workdir` in .claude/orion.json); must be outside the project')
+    parser.add_argument('--engine-timeout', type=float, default=stryker.DEFAULT_ENGINE_TIMEOUT_S,
+                        help='C# and JavaScript/TypeScript only: seconds one Stryker run may take before it is killed '
+                        f'with its process tree (default {stryker.DEFAULT_ENGINE_TIMEOUT_S})')
     parser.add_argument('--paths', nargs='+', default=None, help='only files matching these globs')
     return parser.parse_args(argv)
 
 
 def main(argv=None):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)  # notes and problems keep their order when output is piped
+    except (AttributeError, ValueError):
+        pass
     args = parse_args(argv if argv is not None else sys.argv[1:])
     try:
         return run(args)
@@ -782,20 +804,39 @@ def run(args):
     max_mutants = args.max_mutants if args.max_mutants is not None else settings.get('mutate_max', DEFAULT_MAX_MUTANTS)
     if not isinstance(max_mutants, int) or isinstance(max_mutants, bool) or max_mutants < 1:
         raise UsageError('--max-mutants (or mutate_max) must be an integer of at least 1')
-    default_jobs = max(1, (os.cpu_count() or 1) - 1)
+    default_jobs = max(1, (os.cpu_count() or 1) // 2)  # half: the machine stays usable (2026-11-27: CPUs - 1 froze a workstation)
     jobs = args.jobs if args.jobs is not None else settings.get('mutate_jobs', default_jobs)
     if not isinstance(jobs, int) or isinstance(jobs, bool) or not 1 <= jobs <= MAX_JOBS:
         raise UsageError(f'--jobs (or mutate_jobs) must be an integer from 1 to {MAX_JOBS}')
     if args.json_out and os.path.lexists(args.json_out):
         raise UsageError('--json: the file already exists; it is never overwritten')
-    if args.timeout_factor <= 0 or args.min_timeout <= 0:
-        raise UsageError('--timeout-factor and --min-timeout must be positive')
+    if args.timeout_factor <= 0 or args.min_timeout <= 0 or args.engine_timeout <= 0:
+        raise UsageError('--timeout-factor, --min-timeout and --engine-timeout must be positive')
     changed = changed_lines(root, args.base)
     unsupported = sorted({Path(rel).suffix for rel in changed if Path(rel).suffix in OTHER_CODE_SUFFIXES})
     if unsupported:
-        print(f'orion-mutate: language not supported for {", ".join(unsupported)} files; only Python is mutated. '
-              'Use the project\'s own mutation tool for those.')
+        print(f'orion-mutate: language not supported for {", ".join(unsupported)} files; only Python, C# and '
+              'JavaScript/TypeScript are mutated. Use the project\'s own mutation tool for those.')
     files = tracked_files(root)
+    engines = stryker.select(changed, (lambda rel: any(fnmatch.fnmatch(rel, g) for g in args.paths))
+                             if args.paths else None)
+    engines, dropped = stryker.plan_engines(root, files, engines) if engines else ({}, 0)
+    args.skipped = dropped
+    if not engines:
+        return run_python(args, root, settings, changed, files, per_line, max_mutants, jobs, started)
+    args.collect = []
+    code = 0
+    if any(rel.endswith('.py') and not is_test_path(rel) for rel in changed):
+        print('orion-mutate: [python]')
+        code = run_python(args, root, settings, changed, files, per_line, max_mutants, jobs, started)
+    other_code, collected = stryker.run_engines(sys.modules[__name__], args, root, files, engines, per_line,
+                                                max_mutants, jobs)
+    args.collect.extend(collected)
+    write_combined(args, started)
+    return max(code, other_code)
+
+
+def run_python(args, root, settings, changed, files, per_line, max_mutants, jobs, started):
     mutants, notes = [], []
     for rel, lines in sorted(changed.items()):
         if not rel.endswith('.py') or is_test_path(rel):
@@ -818,7 +859,7 @@ def run(args):
     if skipped:
         print(f'orion-mutate: capped at {max_mutants} mutants, {skipped} candidates skipped by the cap; '
               f'--max-mutants {max_mutants + skipped} runs them all (in a review, only when the orchestrator asks).')
-    args.skipped = skipped
+    args.skipped = skipped + getattr(args, 'skipped', 0)
     base = args.workdir or settings.get('mutate_workdir')
     if base is not None and not isinstance(base, str):
         raise UsageError('mutate_workdir in .claude/orion.json must be a string')
@@ -1119,6 +1160,31 @@ def canary_is_red(work, rel, command, env):
             pass
 
 
+def make_link(source, target):
+    """Link a folder into a disposable copy: a junction on Windows (no privilege needed), else a symlink."""
+    if os.name == 'nt':
+        done = subprocess.run(['cmd', '/c', 'mklink', '/J', str(target), str(source)], capture_output=True)
+        if done.returncode != 0:
+            raise UsageError(f'could not link {source} into the copy: ' + done.stdout.decode('utf-8', 'replace').strip())
+    else:
+        os.symlink(source, target, target_is_directory=True)
+
+
+def write_combined(args, started):
+    """--json with several languages: the totals, plus each language's own result under `languages`."""
+    if not args.json_out:
+        return
+    parts = dict(args.collect)
+    data = {key: sum(part.get(key, 0) for part in parts.values()) for key in ('mutants', 'killed', 'survived', 'timeout')}
+    data['skipped_lines'] = sum(part.get('skipped_lines', 0) + part.get('skipped_by_cap', 0) for part in parts.values())
+    data['not_counted'] = {}
+    for part in parts.values():
+        for status, count in (part.get('not_counted') or {}).items():
+            data['not_counted'][status] = data['not_counted'].get(status, 0) + count
+    data.update(seconds=round(time.monotonic() - started, 1), languages=parts)
+    Path(args.json_out).write_text(json.dumps(data, indent=2), encoding='utf-8')
+
+
 def finish(args, mutants, started, notes):
     mutants = sorted(mutants, key=Mutant.sort_key)
     killed = sum(m.status in ('killed', 'timeout') for m in mutants)
@@ -1128,13 +1194,16 @@ def finish(args, mutants, started, notes):
     print(f'mutants={len(mutants)} killed={killed} survived={len(survived)} timeout={timeouts} seconds={seconds:.1f}')
     for mutant in survived:
         print(mutant.label())
-    if args.json_out:
+    if args.json_out or getattr(args, 'collect', None) is not None:
         data = {'mutants': len(mutants), 'killed': killed, 'survived': len(survived), 'timeout': timeouts,
                 'seconds': round(seconds, 1), 'skipped_by_cap': getattr(args, 'skipped', 0),
                 'rechecked': getattr(args, 'rechecked', 0),
                 'details': [{'file': m.rel, 'line': m.line, 'column': m.column, 'operator': m.operator, 'before': snippet(m.before),
                              'after': snippet(m.after), 'status': m.status} for m in mutants]}
-        Path(args.json_out).write_text(json.dumps(data, indent=2), encoding='utf-8')
+        if getattr(args, 'collect', None) is not None:
+            args.collect.append(('python', data))
+        else:
+            Path(args.json_out).write_text(json.dumps(data, indent=2), encoding='utf-8')
     return 0
 
 

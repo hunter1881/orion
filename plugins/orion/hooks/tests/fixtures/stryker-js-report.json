@@ -1,0 +1,49 @@
+{
+ "schemaVersion": "1.0",
+ "thresholds": {
+  "high": 80,
+  "low": 60,
+  "break": null
+ },
+ "files": {
+  "calc.js": {
+   "language": "javascript",
+   "mutants": [
+    {
+     "id": "1",
+     "mutatorName": "ArithmeticOperator",
+     "replacement": "a + b",
+     "status": "Survived",
+     "location": {
+      "end": {
+       "column": 28,
+       "line": 4
+      },
+      "start": {
+       "column": 25,
+       "line": 4
+      }
+     }
+    },
+    {
+     "id": "0",
+     "mutatorName": "ArrowFunction",
+     "replacement": "() => undefined",
+     "statusReason": "expected 'undefined' to be 'number' // Object.is equality",
+     "status": "Killed",
+     "location": {
+      "end": {
+       "column": 28,
+       "line": 4
+      },
+      "start": {
+       "column": 18,
+       "line": 4
+      }
+     }
+    }
+   ],
+   "source": "export const add=(a,b)=>a+b;\nexport const isBig=(a)=>a>10;\nexport const twice=(a)=>a*2;\nexport const sub=(a,b)=>a-b;\n"
+  }
+ }
+}
