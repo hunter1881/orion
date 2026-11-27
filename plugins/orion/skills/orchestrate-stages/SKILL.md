@@ -31,6 +31,7 @@ The subagent does not see the conversation, so the assignment carries everything
 2. **The worker scopes, then builds.**
    - **Step 0, read-only scope (decision 2026-11-24):** before writing code, the worker lists the touch points (files, functions, tests) with counts and estimates files and minutes. Above the task budget (~15 minutes or ~5 files) it writes no code: it hands back a split proposal (`Task: 1 of M` …, each with its files and tests), and the orchestrator launches those tasks to fresh agents. Reason: a task labelled «single» touched 7 couplings, ran 2 h 16 min and reached 414k context.
    - It runs only its new tests and the touched area's tests; the orchestrator runs the full fast suite once per batch, at integration, and every heavy run one at a time (skill `orion:risk-levels`, Which tests to run). The brief names the project's never-skip test sets.
+   - **Step 0b, research (decision 2026-11-27):** for a new feature, rule or design, or a bug whose cause is a design decision, at Medium and High, the worker writes the References note of skill `orion:research` before code (section 4).
    - Before delivering, it tries to break its own tests and reports how many traps detected them.
 3. **The reviewer verifies on its own.** Runs the tests itself and judges the result, not the path.
 4. **If it rejects, the same worker fixes**, written to by message so that it keeps its context, **unless its context is already above ~250k tokens** (skill `orion:agent-efficiency`, context alarm): then the round goes to a **fresh** worker with the snapshot ref, the findings, the reviewer's sealed scripts and the stage state file. The locks below make that safe. (Whether a fresh worker with a handoff beats the original one below the threshold is still being measured; until then the same worker stays the default.)
@@ -69,8 +70,10 @@ If after two rounds the findings are still of the same family, the orchestrator 
 - No stage is considered finished with red tests, with skipped checks or with references regenerated to cover up a difference.
 - A red-green that cannot be verified, because there is no snapshot of the previous code, is reported as "not verifiable". It is never taken as verified.
 
-## 4. Investigate when needed (Context7 and the web)
-**Yes:**
+## 4. Research (mandatory step 0b, decision 2026-11-27)
+- **Before code**, after the read-only scope, every Medium or High stage that adds a feature, rule or design, or fixes a bug whose cause is a design decision, writes a **References** note: the established method, sources with URL and date, why it fits. Which sources, how (context7 only for library docs, the web only from the curated list, permission for other domains) and the note format: skill `orion:research`. The reviewer rejects a stage that needed the note and has none, or whose code does not follow it.
+
+**Also investigate, at any level:**
 - when using a library, API, CLI or configuration for the first time, or after some time;
 - when in doubt about version, syntax or license;
 - before a decision that is hard to reverse;

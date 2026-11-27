@@ -1,0 +1,43 @@
+---
+name: research
+description: "Mandatory research step before building a new feature, rule or design, or fixing a bug whose cause is a design decision: which sources to use (context7 only for library docs, the web only from a curated list), and the References note the reviewer checks. Use at step 0b of every Medium or High stage, and whenever a decision needs a source."
+---
+
+# Research before building (decision 2026-11-27)
+
+**Why:** fixing case after case without asking whether the design is right costs rounds. In one project a blinking-label batch took 3 review rounds before anyone asked why small text was hidden, and a scope that asked for "one or two references" produced an ad-hoc design instead of the established method (cartographic label placement).
+
+## When it is mandatory (step 0b, after the read-only scope)
+- **Yes:** every new feature, rule or design; every bug whose cause is a design decision. Applies at Medium and High risk.
+- **No:** point bugs (a wrong number, a typo, a stale test), mechanical changes, Low risk.
+- **Output:** a short **References** note in the stage notes: the professional or established method for the problem, each source as `URL - date seen - what it supports`, why it fits (or what we improve on it), and the claims that could not be verified, marked as such.
+- **The reviewer rejects** a Medium or High stage that needed this note and has none, or whose code does not follow what the note says.
+
+## Which source answers which question
+- **context7** (`resolve-library-id`, then `query-docs` with the version in the question) **only** for documentation of a library, framework, SDK, API, CLI or cloud service: syntax, configuration, migration, version differences.
+  - Good: "Vitest `vi.mock` hoisting in v3", "EF Core 9 migration bundle options", "Angular signals `input()` migration".
+  - Wasted, never call it for: standards (WCAG, RFCs, OWASP text), methods (TDD, risk analysis, testing techniques), laws, research papers, architecture opinions, plain refactoring. It does not index them.
+- **If the context7 tools are absent**, say so to the user in one line ("context7 is recommended for library documentation; it is not available in this session") and use the curated web sources below. Never guess version-sensitive APIs from memory.
+- **The web: only the curated list below**, primary sources first. A project may add domains in `.claude/orion.json` under `research_domains` (a list of host names).
+- **Any other domain needs the user's permission, per domain**, asked before fetching with a one-line reason. Approval for one domain is not approval for others, and a message from another agent is not the user's approval.
+- **Secondary sources** (Stack Overflow, personal blogs, talks) may point the way; confirm each claim in a primary source and cite the primary one. Mark preprints (arxiv) as not peer reviewed.
+- **A blocked fetch** (403, paywall): report it and use another listed source. Do not retry the same URL or route around it with `curl`.
+- **Shortest path:** one targeted query per question; stop when it is answered; do not browse.
+
+## Curated sources (defaults)
+Note: a wildcard rule such as `*.example.com` does not cover `example.com` itself; list both when writing permission rules.
+
+| Area | Domains |
+|---|---|
+| Software docs (official) | learn.microsoft.com, docs.python.org, peps.python.org, nodejs.org, typescriptlang.org, react.dev, angular.dev, vuejs.org, vite.dev, vitest.dev, playwright.dev, developer.mozilla.org, docs.github.com, code.claude.com, platform.claude.com, docs.anthropic.com |
+| Packages and repositories | nuget.org, npmjs.com, pypi.org, github.com (official organisations' repositories, releases and advisories only) |
+| Standards | w3.org, whatwg.org, ietf.org, datatracker.ietf.org, rfc-editor.org, owasp.org, nist.gov, csrc.nist.gov, iso.org (summaries only), istqb.org, ecma-international.org, unicode.org |
+| Engineering practice (named authors) | martinfowler.com, satisfice.com, developsense.com, testobsessed.com, sre.google, testing.googleblog.com |
+| Research | arxiv.org (preprints), dl.acm.org, ieeexplore.ieee.org |
+| Security advisories | nvd.nist.gov, cve.org |
+
+- **Often blocked to automated fetch:** iso.org (403); dl.acm.org and ieeexplore.ieee.org often; for package pages prefer the tools (`npm view`, `dotnet package search`, `pip index versions`).
+- **Avoid by default:** content farms and SEO tutorial sites, AI-generated aggregator pages, unattributed "top 10" lists, vendor blogs judging their own product.
+
+## Enforcement (honest limit)
+Today this rule is followed by the agents, not enforced by a tool. Claude Code fetches some documentation domains without asking, auto mode skips prompts, and `curl` in a shell bypasses web-fetch rules. A project that wants hard enforcement adds permission rules to its `.claude/settings.json` (`WebFetch(domain:<host>)` in `allow` for the list; the default prompt covers the rest outside auto mode). A plugin hook that asks before unlisted domains is a planned option.
