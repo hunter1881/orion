@@ -3,5 +3,6 @@
   "description": "Risk-based multi-agent process: risk levels, worker and independent reviewer, correction-round locks (snapshot, red-green, sealed attacks), task-split gate, research, planning and QA skills, and process monitoring.",
   "author": {
     "name": "Orion maintainers"
-  }
+  },
+  "license": "MIT"
 }
