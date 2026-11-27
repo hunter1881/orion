@@ -1038,7 +1038,7 @@ def test_send_message_with_an_agent_shaped_response_still_writes_no_row(tmp_path
 
 def test_hooks_json_sends_send_message_to_the_rounds_log_only(tmp_path):
     hooks = json.loads((PLUGIN / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']['PostToolUse']
-    by_script = {h['command'].split('/')[-1].split('.py')[0]: m['matcher'] for m in hooks for h in m['hooks']}
+    by_script = {h['command'].split('run-hook.cmd ')[1].split('.py')[0]: m['matcher'] for m in hooks for h in m['hooks']}
     assert 'SendMessage' in by_script['rounds_log'].split('|')
     assert 'SendMessage' not in by_script['usage_log'].split('|')
 
@@ -1174,7 +1174,7 @@ def test_foreground_stop_clears_the_run_start_and_writes_nothing(tmp_path, proje
 
 def test_hooks_json_wires_subagent_start_to_the_rounds_log_only():
     hooks = json.loads((PLUGIN / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
-    assert [h['command'].split('/')[-1].split('.py')[0] for m in hooks['SubagentStart'] for h in m['hooks']] == [
+    assert [h['command'].split('run-hook.cmd ')[1].split('.py')[0] for m in hooks['SubagentStart'] for h in m['hooks']] == [
         'rounds_log']
 
 

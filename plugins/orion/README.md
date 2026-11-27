@@ -16,7 +16,7 @@ It replaces about 8k tokens of always-loaded global rules with about 1.8k tokens
   - session start (the core facts);
   - split gate;
   - commit review gate;
-  - reviewer write gate;
+  - write gate (per agent: the reviewer writes only its memory, `.cache/` and `.tmp/`; the researcher only `.tmp/research/`; QA only `.tmp/qa/` and new spec files under test folders (never an existing file); it also works inside git worktrees; shell writes are not inspected);
   - usage log;
   - subagent stop report.
 
@@ -60,7 +60,7 @@ python -m pytest hooks/tests skills/correction-round/scripts -q
 ```
 
 ## Requirements
-- Python 3 on PATH as `python`, used by the hooks. Without it the hooks fail open, so **no gate blocks anything**. Check with `python --version` in the shell Claude Code uses.
+- **Python:** the hooks need Python 3.9 or newer; the correction-round tools (`round_guard.py`, which reads TOML with `tomllib`) need 3.11 or newer and say so when started on an older one. `orion-mutate` has no 3.10+ syntax (checked by parsing it as 3.9, not by running it on 3.9); its Python engine uses 3.11 features when present. Python must be on PATH as `python` or `python3`. The launcher caches the interpreter it found (in the plugin data folder, else a per-user cache folder; nothing is cached when no per-user folder is known) and checks it again at every session start: a broken interpreter is replaced or the cache deleted, with the visible "gates are off" line; between two session starts a cached interpreter that breaks leaves the gates off. Hooks run through the launcher `hooks/run-hook.cmd` (a cmd/sh polyglot, so it works on Windows with or without Git Bash, and on macOS and Linux). The launcher takes the hook by name (`./run-hook.cmd <name>.py`, after a `cd` into the hooks folder), refuses anything that is not a plain `<name>.py` there, tries `python` then `python3`, skips any that does not run or is older than 3.9, and caches the interpreter path (`orion-hooks-python.txt` in `CLAUDE_PLUGIN_DATA`, else `LOCALAPPDATA` or `TEMP` on Windows, else `XDG_CACHE_HOME` or `~/.cache`); a cached interpreter that no longer exists is looked up again. Without a usable Python the hooks fail open, so **no gate blocks anything**; the SessionStart hook then prints one visible line saying so. A hook that fails to start never blocks a tool call (`onFailure: continue` on the PreToolUse hooks; needs Claude Code 2.1.295 or newer). **Known limit:** under Git Bash on Windows, a plugin folder whose path contains `(` or `&` makes the launcher fail to start (Git Bash passes the unquoted path to cmd.exe); the gates are then off for that install. Spaces and other characters work in Git Bash, pwsh and Windows PowerShell 5.1. Check with `python --version` in the shell Claude Code uses.
 - git, used by the correction-round tool.
 - **Language-server plugins** for the languages of the repo. The agents rely on LSP lookups to read less (skill `orion:agent-efficiency`). Without them, LSP calls fail and agents fall back to reading whole files:
   ```

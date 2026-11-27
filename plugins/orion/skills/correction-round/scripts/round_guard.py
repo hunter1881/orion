@@ -32,6 +32,10 @@ import subprocess
 import sys
 import tempfile
 import time
+if sys.version_info < (3, 11):  # tomllib is in the standard library from 3.11
+    sys.exit("round_guard.py needs Python 3.11 or newer (it reads TOML with tomllib); found "
+             f"{sys.version_info[0]}.{sys.version_info[1]}. Install Python 3.11+ and run it with that one.")
+
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath

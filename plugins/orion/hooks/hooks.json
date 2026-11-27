@@ -6,16 +6,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/session_start.py\""
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd session_start.py; exit $LASTEXITCODE",
+            "timeout": 10
           },
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_reminder.py\"",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd rounds_reminder.py; exit $LASTEXITCODE",
             "timeout": 15
           },
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/background_check.py\"",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd background_check.py; exit $LASTEXITCODE",
             "timeout": 10
           }
         ]
@@ -27,7 +28,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/split_task_gate.py\""
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd split_task_gate.py; exit $LASTEXITCODE",
+            "timeout": 10,
+            "onFailure": "continue"
           }
         ]
       },
@@ -36,7 +39,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/reviewer_write_gate.py\""
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd reviewer_write_gate.py; exit $LASTEXITCODE",
+            "timeout": 10,
+            "onFailure": "continue"
           }
         ]
       }
@@ -47,7 +52,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/usage_log.py\""
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd usage_log.py; exit $LASTEXITCODE",
+            "timeout": 10
           }
         ]
       },
@@ -56,7 +62,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_log.py\"",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd rounds_log.py; exit $LASTEXITCODE",
             "timeout": 30
           }
         ]
@@ -66,7 +72,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/background_check.py\"",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd background_check.py; exit $LASTEXITCODE",
             "timeout": 10
           }
         ]
@@ -77,7 +83,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_log.py\"",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd rounds_log.py; exit $LASTEXITCODE",
             "timeout": 30
           }
         ]
@@ -88,12 +94,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rounds_log.py\"",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd rounds_log.py; exit $LASTEXITCODE",
             "timeout": 30
           },
           {
             "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/background_check.py\"",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd background_check.py; exit $LASTEXITCODE",
             "timeout": 10
           }
         ]

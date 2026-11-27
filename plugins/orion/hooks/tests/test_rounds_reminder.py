@@ -94,6 +94,54 @@ def test_values_outside_the_fixed_sets_are_listed(tmp_path):
     assert "2026-11-21 b 0: role 'checker', level 'mid', verdict 'ok'" in out and " a 0:" not in out
 
 
+def test_rows_waiting_for_labels_are_not_invalid_and_are_listed_once_with_their_ids(tmp_path):
+    rows = ("2026-11-21,a,,worker,sonnet,,,,,,,,,,,a00000001aa\n"
+            "2026-11-21,b,,reviewer,sonnet,,,,,,,,,,,a00000002aa\n"
+            "2026-11-21,c,1,reviewer,sonnet,high,approved,,,,,,,0,,a00000003aa\n")
+    project, sessions = setup(tmp_path, rows)
+    out = run(project, sessions).stdout
+    assert "outside the fixed sets" not in out
+    assert out.count("still wait for their labels") == 1 and "2 row(s)" in out
+    assert "a00000001aa, a00000002aa" in out and "a00000003aa" not in out
+    assert "orion-round <agent-id> --stage" in out
+
+
+def test_real_invalid_values_are_still_reported_next_to_waiting_rows(tmp_path):
+    rows = ("2026-11-21,a,,worker,sonnet,,,,,,,,,,,a00000001aa\n"
+            "2026-11-21,b,0,checker,sonnet,mid,ok,,,,,,,0,,a00000002aa\n"
+            "2026-11-21,c,0,worker,sonnet,,ok,,,,,,,0,,a00000003aa\n")
+    project, sessions = setup(tmp_path, rows)
+    out = run(project, sessions).stdout
+    assert "2 row(s) use values outside the fixed sets" in out
+    assert "b 0: role 'checker', level 'mid', verdict 'ok'" in out and "c 0: verdict 'ok'" in out and " a :" not in out
+
+
+def test_reminder_never_tells_the_user_to_write_rows_by_hand(tmp_path):
+    rows = "2026-11-21,s,1,reviewer,sonnet,high,approved,,,,,,,,,a00000001aa\n"
+    project, sessions = setup(tmp_path, rows)
+    make_agent(sessions, "a00000002aa", "orion:software-engineer", stamp="2026-11-22T10:00:00Z")
+    out = run(project, sessions).stdout
+    assert "add one per round" not in out and "add it to that approval row" not in out
+    assert "`orion-round` only edits rows that exist" in out and "check that Python 3.11+ is on PATH" in out
+    assert "orion-round --set-defects <agent-id> N" in out
+
+
+def test_empty_values_that_are_not_waiting_labels_are_still_invalid(tmp_path):
+    """Empty level/verdict only count as waiting on a hook row (agent id); empty role and hand rows stay invalid."""
+    rows = ("2026-11-21,hand-verdict,1,reviewer,sonnet,high,,,,,,,,0,,\n"
+            "2026-11-21,hand-level,1,reviewer,sonnet,,approved,,,,,,,0,,\n"
+            "2026-11-21,hand-role,1,,sonnet,high,approved,,,,,,,0,,\n"
+            "2026-11-21,hook-role,1,,sonnet,high,approved,,,,,,,0,,a00000004aa\n"
+            "2026-11-21,hook-waiting,,worker,sonnet,,,,,,,,,,,a00000005aa\n")
+    project, sessions = setup(tmp_path, rows)
+    out = run(project, sessions).stdout
+    assert "4 row(s) use values outside the fixed sets" in out
+    for stage, bad in (("hand-verdict", "verdict ''"), ("hand-level", "level ''"), ("hand-role", "role ''"),
+                       ("hook-role", "role ''")):
+        assert f"{stage} 1: {bad}" in out, stage
+    assert "hook-waiting" not in out and "1 row(s) in ROUNDS.csv still wait for their labels" in out
+
+
 def test_non_iso_date_is_reported_and_does_not_silence_the_rest(tmp_path):
     rows = ("2026-11-17,s,1,reviewer,sonnet,medium,approved,,,,,,,,,a00000001aa\n"
             "21/11/2026,t,1,reviewer,sonnet,medium,approved,,,,,,,,,a00000002aa\n")

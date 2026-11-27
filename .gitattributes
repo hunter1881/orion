@@ -2,3 +2,4 @@
 plugins/orion/bin/orion-round text eol=lf
 *.sh text eol=lf
 plugins/orion/bin/orion-mutate text eol=lf
+plugins/orion/hooks/run-hook.cmd text eol=lf
