@@ -28,20 +28,20 @@ It replaces about 8k tokens of always-loaded global rules with about 1.8k tokens
 ## Install (one repo, project scope)
 From GitHub (private repo: the machine must be logged in to GitHub with access to it):
 ```
-claude plugin marketplace add hunter1881/orion --scope project
+claude plugin marketplace add <owner>/<repo> --scope project
 claude plugin install orion@orion-marketplace --scope project
 ```
 From a local clone:
 ```
-claude plugin marketplace add F:/orion --scope project
+claude plugin marketplace add <path-to-clone> --scope project
 claude plugin install orion@orion-marketplace --scope project
 ```
 Commit `.claude/settings.json` so the repo declares the plugin.
 
 ## Check
 ```
-claude plugin validate F:/orion
-claude --plugin-dir F:/orion/plugins/orion plugin details orion
+claude plugin validate <path-to-clone>
+claude --plugin-dir <path-to-clone>/plugins/orion plugin details orion
 python -m pytest hooks/tests skills/correction-round/scripts -q
 ```
 
