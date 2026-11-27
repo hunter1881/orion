@@ -3,7 +3,7 @@ Python is mutated by this file; C# by Stryker.NET and JavaScript/TypeScript by S
 see "Other languages" below). One command, one summary line per language.
 
   orion-mutate --base <git ref> [--per-line N] [--max-mutants M] [--jobs N] [--timeout-factor F]
-               [--min-timeout S] [--test-command "..."] [--json out.json] [--paths GLOB ...]
+               [--min-timeout S] [--priority low|normal] [--test-command "..."] [--json out.json] [--paths GLOB ...]
 
 Method (Google, "Practical Mutation Testing at Scale", IEEE TSE 2021): mutate only the lines added or changed
 between --base and the working tree, skip arid lines (logging, print, docstrings, imports, f-strings), and cap the
@@ -16,6 +16,16 @@ disposable copy of the whole project on disk (the extra copies are made from the
 share a file. Use --jobs 1 when the tests share state outside the copy (a fixed port, a file, a database). The
 mutant timeout comes from one unloaded baseline run, so after the parallel phase each mutant that timed out is run
 again alone and only that run counts (the number re-checked is printed).
+
+Priority: test runs start at low CPU priority by default (--priority normal, or `mutate_priority` in
+.claude/orion.json; the flag wins), so the machine stays usable. Windows: BELOW_NORMAL in the creation flags and as a
+Job Object limit (it covers grandchildren, and a member cannot raise it). POSIX: the orchestrator lowers its own nice
+by 10 once (every child inherits it); on Python 3.11+ jobs use a process group instead of a new session, so on Linux
+all jobs share the orchestrator's autogroup (one CPU share instead of one each). Nice only orders threads inside an
+autogroup, so it does not make the jobs yield to the user's other programs; systemd cgroups override autogroup; before
+Python 3.11 each job is still its own session. Only the CPU priority
+is lowered: disk I/O and memory pressure are NOT covered (each job is a full copy of the project), so keep --jobs
+modest. If the priority cannot be set, the run continues at normal priority and prints one note.
 
 Safety: the project is never written. The working tree (tracked and untracked, not ignored files; links and
 junctions are skipped) is copied once to a disposable folder in the system temp folder; each mutant is written into
@@ -74,6 +84,13 @@ DEFAULT_MIN_TIMEOUT_S = 10.0
 BASELINE_TIMEOUT_S = 1800
 SETTINGS = Path('.claude') / 'orion.json'
 SNIPPET_MAX = 60
+PRIORITIES = ('low', 'normal')
+DEFAULT_PRIORITY = 'low'
+POSIX_NICE_INCREMENT = 10
+LOW_PRIORITY = DEFAULT_PRIORITY == 'low'  # set once per run by apply_priority(); read by spawn and run_command
+_niced = None  # None: not tried yet; True: nice lowered; False: it failed
+_noted = set()
+_note_lock = threading.Lock()
 # Operators in priority order.
 OPERATORS = ('comparison', 'boolean', 'arithmetic', 'constant', 'return', 'negate-if', 'remove-call')
 PRIORITY = {name: i for i, name in enumerate(OPERATORS)}
@@ -567,6 +584,8 @@ if os.name == 'nt':
 
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x0020
+    BELOW_NORMAL_PRIORITY_CLASS = 0x4000
     PROCESS_SET_QUOTA_AND_TERMINATE = 0x0100 | 0x0001
     CREATE_SUSPENDED = 0x00000004
     TH32CS_SNAPTHREAD = 0x00000004
@@ -609,17 +628,39 @@ if os.name == 'nt':
     _kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
 
 
-def _assign_to_job(job, proc):
-    """Windows: set KILL_ON_JOB_CLOSE on the job and put the (suspended) process in it. True on success."""
+def note_once(message):
+    """Print a note a single time per run (it can be raised from several job threads)."""
+    with _note_lock:
+        if message in _noted:
+            return
+        _noted.add(message)
+    print(f'orion-mutate: {message}')
+
+
+def _set_job_limits(job, low):
     limits = _ExtendedLimits()
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if low:
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS
+        limits.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS
+    return bool(_kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                                                  ctypes.byref(limits), ctypes.sizeof(limits)))
+
+
+def _assign_to_job(job, proc):
+    """Windows: set KILL_ON_JOB_CLOSE (and, when LOW_PRIORITY, the BELOW_NORMAL priority class, which applies to every
+    process in the job) on the job and put the (suspended) process in it. True on success. If only the priority
+    limit is refused, the job is set again without it and a note is printed: the run never fails because of priority."""
     process = _kernel32.OpenProcess(PROCESS_SET_QUOTA_AND_TERMINATE, False, proc.pid)
     if not process:
         return False
     try:
-        return bool(_kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                                                      ctypes.byref(limits), ctypes.sizeof(limits))
-                    and _kernel32.AssignProcessToJobObject(job, process))
+        if not _set_job_limits(job, LOW_PRIORITY):
+            if not LOW_PRIORITY or not _set_job_limits(job, False):
+                return False
+            note_once('could not set a low priority limit on the job; the processes keep the priority they were '
+                      'created with (use --priority normal to silence this note)')
+        return bool(_kernel32.AssignProcessToJobObject(job, process))
     finally:
         _kernel32.CloseHandle(process)
 
@@ -670,9 +711,12 @@ def spawn(command, kwargs):
     If the job cannot be created or the process cannot be assigned, the suspended child is killed (never left
     suspended) and the command is started again without a job, so kill_tree falls back to `taskkill /T`.
     If anything fails or is interrupted after the child exists (resume, Ctrl-C), the child is killed, the job is
-    closed and the error is raised. POSIX: plain Popen, job is None."""
+    closed and the error is raised. A low priority (LOW_PRIORITY) is also passed in the creation flags, so the child
+    is low before it is resumed, in the fallback too. POSIX: plain Popen, job is None."""
     if os.name != 'nt':
         return subprocess.Popen(command, **kwargs), None
+    if LOW_PRIORITY:
+        kwargs = {**kwargs, 'creationflags': kwargs.get('creationflags', 0) | subprocess.BELOW_NORMAL_PRIORITY_CLASS}
     job = _kernel32.CreateJobObjectW(None, None)
     if job:
         try:
@@ -712,6 +756,39 @@ def kill_tree(proc, job=None):
     proc.communicate()
 
 
+def posix_group_kwargs(low, version=None):
+    """Popen options that put the job in its own process group, so killpg reaches the whole tree. A low priority job
+    uses process_group=0 (Python 3.11+) and not a new session: on Linux all jobs then share one autogroup (one CPU
+    share instead of one each); nice only orders them inside it. Otherwise (or before 3.11) it is a session."""
+    if low and (version or sys.version_info) >= (3, 11):
+        return {'process_group': 0}
+    return {'start_new_session': True}
+
+
+def apply_priority(mode, nice=getattr(os, 'nice', None)):
+    """Set LOW_PRIORITY for this run. POSIX: lower the orchestrator's own nice once; every job and test inherits it
+    (a failure is a note, the run goes on at normal priority). Windows: the job and the creation flags do it (spawn)."""
+    global LOW_PRIORITY, _niced
+    LOW_PRIORITY = mode == 'low'
+    if not LOW_PRIORITY or nice is None:
+        return
+    if _niced is None:  # once per process: nice adds up and cannot be undone
+        try:
+            nice(POSIX_NICE_INCREMENT)
+            _niced = True
+        except OSError as error:
+            _niced = False
+            note_once(f'could not lower the process priority ({error}); running at normal priority')
+    LOW_PRIORITY = _niced
+
+
+def resolve_priority(flag, settings):
+    mode = flag if flag is not None else settings.get('mutate_priority', DEFAULT_PRIORITY)
+    if mode not in PRIORITIES:
+        raise UsageError(f'--priority (or mutate_priority) must be one of: {", ".join(PRIORITIES)}')
+    return mode
+
+
 def run_command(command, cwd, env, timeout, capture, stop=None):
     """Run a command; kill its whole process tree on timeout, or as soon as `stop` (a threading.Event) is set.
     Return (returncode or None on timeout or stop, output)."""
@@ -719,7 +796,7 @@ def run_command(command, cwd, env, timeout, capture, stop=None):
               'stdout': subprocess.PIPE if capture else subprocess.DEVNULL,
               'stderr': subprocess.STDOUT if capture else subprocess.DEVNULL}
     if os.name != 'nt':
-        kwargs['start_new_session'] = True
+        kwargs.update(posix_group_kwargs(LOW_PRIORITY))
     proc, job = spawn(command, kwargs)
     deadline = time.monotonic() + timeout
     try:
@@ -770,6 +847,10 @@ def parse_args(argv):
                         help='mutant timeout = baseline seconds x factor (default 10)')
     parser.add_argument('--min-timeout', type=float, default=DEFAULT_MIN_TIMEOUT_S,
                         help='lower bound of the mutant timeout in seconds (default 10)')
+    parser.add_argument('--priority', choices=PRIORITIES, default=None, help='CPU priority of the test runs (default low, '
+                        'or `mutate_priority` in .claude/orion.json; the flag wins): low keeps the machine usable '
+                        '(BELOW_NORMAL on Windows, nice +10 on POSIX); normal changes nothing. Disk I/O and memory '
+                        'are not covered by it')
     parser.add_argument('--test-command', default=None, help='command run in the copy; exit 0 = tests pass')
     parser.add_argument('--json', dest='json_out', default=None, help='also write the result as JSON')
     parser.add_argument('--workdir', default=None, help='existing folder that holds the disposable copy (default: the '
@@ -808,10 +889,12 @@ def run(args):
     jobs = args.jobs if args.jobs is not None else settings.get('mutate_jobs', default_jobs)
     if not isinstance(jobs, int) or isinstance(jobs, bool) or not 1 <= jobs <= MAX_JOBS:
         raise UsageError(f'--jobs (or mutate_jobs) must be an integer from 1 to {MAX_JOBS}')
+    priority = resolve_priority(args.priority, settings)
     if args.json_out and os.path.lexists(args.json_out):
         raise UsageError('--json: the file already exists; it is never overwritten')
     if args.timeout_factor <= 0 or args.min_timeout <= 0 or args.engine_timeout <= 0:
         raise UsageError('--timeout-factor, --min-timeout and --engine-timeout must be positive')
+    apply_priority(priority)
     changed = changed_lines(root, args.base)
     unsupported = sorted({Path(rel).suffix for rel in changed if Path(rel).suffix in OTHER_CODE_SUFFIXES})
     if unsupported:
