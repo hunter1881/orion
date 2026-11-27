@@ -57,6 +57,7 @@ environment problem (a missing tool or runtime, an unsupported runner, a hung or
 import argparse
 import ast
 import bisect
+import codecs
 import fnmatch
 import json
 import os
@@ -1223,6 +1224,44 @@ def tripped(root, watched, when):
     return True
 
 
+def canary_insert_line(source):
+    """Index (0-based) of the first line where code may start: after the module docstring and every
+    `from __future__` import, which Python requires to come first. 0 when there are none; None when the source
+    does not parse."""
+    try:
+        body = ast.parse(source).body
+    except (SyntaxError, ValueError):
+        return None
+    end = 0
+    for position, node in enumerate(body):
+        is_doc = (position == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                  and isinstance(node.value.value, str))
+        is_future = isinstance(node, ast.ImportFrom) and node.module == '__future__' and node.level == 0
+        if not (is_doc or is_future):
+            break
+        end = node.end_lineno
+    return end
+
+
+def with_canary(original, marker):
+    """The module source with the canary at the top, so it runs before any code that can exit (a script ending
+    in `sys.exit(main())`, run by the tests as a subprocess, would never reach a canary placed at the end).
+    Falls back to the end of the file when the source does not parse."""
+    line = (f'import os as _orion_os; open({str(marker)!r}, "w").close(); _orion_os._exit({CANARY_EXIT})\n').encode()
+    bom = codecs.BOM_UTF8 if original.startswith(codecs.BOM_UTF8) else b''  # must stay the first bytes
+    body = original[len(bom):]
+    lines = body.splitlines(keepends=True)
+    index = canary_insert_line(body)
+    if index is None:
+        return original + b'\n' + line
+    if index == 0:  # no docstring or future import: stay behind the shebang and the encoding declaration (PEP 263)
+        while index < len(lines) and (not lines[index].strip() or lines[index].lstrip().startswith(b'#')):
+            index += 1
+    if index and not lines[index - 1].endswith((b'\n', b'\r')):
+        lines[index - 1] += b'\n'
+    return bom + b''.join(lines[:index]) + line + b''.join(lines[index:])
+
+
 def canary_is_red(work, rel, command, env):
     """Break the module on purpose: when imported from the copy it records a marker file and exits with
     CANARY_EXIT at once (os._exit: nothing can swallow it). The tests must hit it. The marker proves the copy's
@@ -1230,9 +1269,8 @@ def canary_is_red(work, rel, command, env):
     target = work / rel
     marker = work / CANARY_MARKER
     original = target.read_bytes()
-    line = (f'\nimport os as _orion_os\nopen({str(marker)!r}, "w").close()\n_orion_os._exit({CANARY_EXIT})\n')
     try:
-        target.write_bytes(original + line.encode())
+        target.write_bytes(with_canary(original, marker))
         code, _ = run_command(command, work, env, BASELINE_TIMEOUT_S, capture=False)
         return marker.exists() and code is not None and code != 0
     finally:

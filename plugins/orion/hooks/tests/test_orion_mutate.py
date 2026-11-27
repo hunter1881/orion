@@ -476,6 +476,126 @@ def test_canary_stops_when_the_tests_import_the_project(tmp_path):
     assert 'mutants=' not in done.stdout
 
 
+SCRIPT_V0 = '''import sys
+
+
+def clamp(value, low):
+    return 0
+
+
+def main():
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+'''
+SCRIPT_V1 = '''import sys
+
+
+def clamp(value, low):
+    if value < low:
+        return low
+    return value
+
+
+def main():
+    print(clamp(1, 5))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+'''
+SCRIPT_TEST = '''import subprocess
+import sys
+from pathlib import Path
+
+
+def test_script_prints_the_clamped_value():
+    script = Path(__file__).resolve().parents[1] / 'tool.py'
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+    assert done.returncode == 0 and done.stdout.strip() == '5'
+'''
+
+
+def make_script_repo(tmp_path, final):
+    repo = make_repo(tmp_path, module=SCRIPT_V0, test=SCRIPT_TEST)
+    (repo / 'tool.py').write_text(SCRIPT_V0, encoding='utf-8')
+    run_git(repo, 'add', '-A')
+    run_git(repo, 'commit', '-q', '-m', 'script')
+    (repo / 'tool.py').write_text(final, encoding='utf-8')
+    return repo
+
+
+def test_canary_reaches_a_script_that_ends_in_sys_exit(tmp_path):
+    """Seen twice by reviewers: a canary placed at the end never ran for `sys.exit(main())` scripts."""
+    repo = make_script_repo(tmp_path, SCRIPT_V1)
+    done = mutate(repo, tmp_path, '--paths', 'tool.py', '--test-command', f'"{sys.executable}" -m pytest tests -q -x')
+    assert done.returncode == 0, done.stderr
+    assert 'import the project, not the copy' not in done.stderr
+    assert int(summary(done.stdout)['mutants']) > 0
+
+
+@pytest.mark.parametrize('head', [
+    '"""Doc."""\nfrom __future__ import annotations\n',
+    '"""Doc."""\nfrom __future__ import annotations\nfrom __future__ import division\n',
+    '"""Doc\nover two lines."""\n',
+    'from __future__ import annotations',
+    '',
+])
+def test_canary_goes_after_the_docstring_and_future_imports(tmp_path, head):
+    work = tmp_path / 'work'
+    work.mkdir()
+    (work / 'calc.py').write_bytes((head + '\nX: int = 1\n').encode())
+    env = dict(os.environ, PYTHONPATH=str(work))
+    red = om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'import calc'], env)  # not inside the assert: pytest would print the env dict argument
+    assert red is True
+
+
+def test_with_canary_puts_the_canary_right_after_docstring_and_future_import(tmp_path):
+    source = om.with_canary(b'"""Doc."""\nfrom __future__ import annotations\nX = 1\n', tmp_path / 'm')
+    lines = source.decode().splitlines()
+    assert lines[:2] == ['"""Doc."""', 'from __future__ import annotations'] and 'os._exit' in lines[2]
+    assert lines[3] == 'X = 1'
+
+
+BOM = b'\xef\xbb\xbf'
+HEADERS = {
+    'bom_no_docstring': BOM + b'X = 1\n',
+    'bom_comment': BOM + b'# header\nX = 1\n',
+    'bom_docstring': BOM + b'"""Doc."""\nX = 1\n',
+    'shebang_latin1': b'#!/usr/bin/env python\n# -*- coding: latin-1 -*-\nX = "\xe9"\n',
+    'coding_line1_latin1': b'# coding=latin-1\n\nX = "\xe9"\n',
+    'shebang_only': b'#!/usr/bin/env python\nX = 1\n',
+}
+
+
+@pytest.mark.parametrize('name', sorted(HEADERS))
+def test_canary_keeps_the_bom_shebang_and_encoding_declaration_in_place(tmp_path, name):
+    work = tmp_path / 'work'
+    work.mkdir()
+    original = HEADERS[name]
+    (work / 'calc.py').write_bytes(original)
+    env = dict(os.environ, PYTHONPATH=str(work))
+    red = om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'import calc'], env)  # not inside the assert: pytest would print the env dict argument
+    assert red is True
+    assert (work / 'calc.py').read_bytes() == original  # restored byte-identical
+    kept = om.with_canary(original, work / 'm')
+    assert kept.startswith(original.split(b"X")[0]) and kept.count(BOM) == original.count(BOM)  # the header stays first
+
+
+def test_canary_is_the_first_line_when_there_is_no_docstring_or_future_import(tmp_path):
+    for body in (b'X = 1\n', b'import sys\n"""not a docstring"""\n', b'', b'1\n'):
+        lines = om.with_canary(body, tmp_path / 'm').splitlines()
+        assert 'os._exit' in lines[0].decode(), body
+
+
+def test_canary_falls_back_to_the_end_when_the_source_does_not_parse(tmp_path):
+    source = om.with_canary(b'def broken(:\n', tmp_path / 'm')
+    assert source.startswith(b'def broken(:\n') and b'os._exit' in source.splitlines()[-1]
+
+
 def test_import_path_puts_copy_sources_first_and_drops_project_entries(tmp_path):
     root, work = tmp_path / 'proj', tmp_path / 'work'
     (work / 'a' / 'src').mkdir(parents=True)
@@ -724,10 +844,14 @@ def test_canary_needs_its_own_marker_not_any_failure(tmp_path):
     env = dict(os.environ, PYTHONPATH=str(work))
     ok = om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'import calc'], env)
     assert ok is True and (work / 'calc.py').read_text() == 'X = 1\n' and not (work / om.CANARY_MARKER).exists()
-    assert om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'raise SystemExit(1)'], env) is False
-    assert om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'raise SystemExit(99)'], env) is False
-    assert om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'pass'], env) is False
-    assert om.canary_is_red(work, Path('calc.py'), [sys.executable, '-I', '-c', 'import calc'], env) is False
+    red = om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'raise SystemExit(1)'], env)  # not inside the assert: pytest would print the env dict argument
+    assert red is False
+    red = om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'raise SystemExit(99)'], env)  # not inside the assert: pytest would print the env dict argument
+    assert red is False
+    red = om.canary_is_red(work, Path('calc.py'), [sys.executable, '-c', 'pass'], env)  # not inside the assert: pytest would print the env dict argument
+    assert red is False
+    red = om.canary_is_red(work, Path('calc.py'), [sys.executable, '-I', '-c', 'import calc'], env)  # not inside the assert: pytest would print the env dict argument
+    assert red is False
     done = subprocess.run([sys.executable, '-c', 'import calc'], env=env, cwd=work, capture_output=True)
     assert done.returncode == 0  # the restored file imports cleanly: the canary leaves nothing behind
 
