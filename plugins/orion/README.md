@@ -38,6 +38,20 @@ claude plugin install orion@orion-marketplace --scope project
 ```
 Commit `.claude/settings.json` so the repo declares the plugin.
 
+## Recommended MCP servers
+Orion works without them, and each agent says what it misses and recommends installing them when it needs one.
+- **context7** (library and framework documentation for the research step, skill `orion:research`): see its README for the install command.
+- **Playwright MCP** (the `qa-engineer` agent; required for UI testing), with these options:
+  - `--isolated`: each browser session starts clean, in memory, so a reproduced bug does not depend on an earlier session;
+  - `--caps=storage`: lets QA load a saved test login (storage-state file) instead of typing credentials;
+  - `--output-dir .tmp/qa`: screenshots and evidence stay in the project;
+  - optional `--allowed-origins "<test origins>"`: a guard against slips, not a security boundary.
+  ```
+  claude mcp add -s user playwright -- npx @playwright/mcp@latest --isolated --caps=storage --output-dir .tmp/qa
+  ```
+  To verify on each machine; on Windows the command may need a `cmd /c` wrapper. An existing server without these options keeps working; QA reports what it misses.
+- **Chrome DevTools MCP** (optional, performance and Lighthouse only).
+
 ## Check
 ```
 claude plugin validate <path-to-clone>
