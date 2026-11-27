@@ -21,7 +21,7 @@ Decision (2026-11-13), after the multi-agent audit of 11/12 (topic D): a trivial
 - The highest level that is triggered wins. When in doubt, the highest.
 - The orchestrator writes the level in the assignment, with the trigger that activated it. The reviewer can raise it, never lower it.
 - **Models** for each role: skill `orion:subagent-models` (the only place that says it).
-- **Review rounds, minors, re-review scope and the round cap:** skill `orion:orchestrate-stages` §2 (the only place that says it). At every level the re-review runs only the tests of what changed plus its attacks, never a suite the worker already ran.
+- **Review rounds, minors, re-review scope and when rounds stop:** skill `orion:orchestrate-stages` §2 (the only place that says it). At every level the re-review runs only the tests of what changed plus its attacks, never a suite the worker already ran.
 - The rejection criteria and the locks of the skill `orion:correction-round` do not change with the level.
 - If the project defines other triggers, they are added to these; they do not replace them.
 - **Ask the user about risk only at high level** (decision 2026-11-13): at medium or low level the orchestrator chooses the level, writes it in the assignment and continues without consulting. At high level, the user is told before launching, with the trigger.

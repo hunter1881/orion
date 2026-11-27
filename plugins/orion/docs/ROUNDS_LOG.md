@@ -34,7 +34,7 @@ orchestrator: orion-round <agent-id> --stage .. --verdict ..   (judgment fields 
   foreground run ("PostToolUse writes that row"), and the writer also skipped any agent id that already had a row.
   A resumed agent does not fire a new Agent PostToolUse, so nothing ever updated the row.
 - **Decision: one row per round, not one per agent id.** `orchestrate-stages` defines the log as "one row per worker
-  or reviewer round" and decides the round cap from those rows; `orion-round` replaces the judgment fields it is
+  or reviewer round" and decides from those rows when rounds stop (skill orchestrate-stages); `orion-round` replaces the judgment fields it is
   given. An earlier version of this hook updated a resumed agent's single row in place; that let `orion-round --round
   1` overwrite the round-0 verdict, blocking and major counts of the same agent (judgment history lost).
   - A stop of an agent whose **last row has any judgment field set** (`stage`, `round`, `level`, `verdict`, `blocking`, `major`, `minor`, `red_green`, `defects_after_approval`, `note` or `mutants`: the orchestrator closed or labeled that round) appends a NEW row with
