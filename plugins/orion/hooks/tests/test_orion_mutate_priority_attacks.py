@@ -91,7 +91,11 @@ def test_A3_normal_after_low_in_the_same_process_is_normal_again(state):
     low = om.run_command([sys.executable, '-c', PRINT_CLASS], '.', None, 60, capture=True)[1].strip()
     om.apply_priority('normal')
     normal = om.run_command([sys.executable, '-c', PRINT_CLASS], '.', None, 60, capture=True)[1].strip()
-    assert int(low, 16) == 0x4000 and int(normal, 16) != 0x4000, (low, normal)
+    own = ctypes.windll.kernel32
+    own.GetCurrentProcess.restype = ctypes.c_void_p
+    own.GetPriorityClass.argtypes = [ctypes.c_void_p]
+    parent = own.GetPriorityClass(own.GetCurrentProcess())  # 'normal' = not lowered: same class as the caller
+    assert int(low, 16) == 0x4000 and int(normal, 16) == parent, (low, normal, hex(parent))
 
 
 def make_repo(tmp_path, setting):

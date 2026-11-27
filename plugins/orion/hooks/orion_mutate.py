@@ -11,7 +11,7 @@ mutants per line (default 2, or `mutants_per_line` in .claude/orion.json), choos
 comparison, boolean, arithmetic sign, constant boundary, return value, negated if, removed call statement.
 A review is capped at --max-mutants (default 30, or `mutate_max` in .claude/orion.json): the candidates are taken by
 operator priority (every operator present keeps at least one place, two if room allows), spread over the files and lines (round-robin), and the number skipped by the cap is printed.
-Mutants run in parallel, --jobs N at a time (default: half the CPUs, or `mutate_jobs`); every job has its own
+Mutants run in parallel, --jobs N at a time (default: half the logical processors (threads), or `mutate_jobs`); every job has its own
 disposable copy of the whole project on disk (the extra copies are made from the first one), so two mutants never
 share a file. Use --jobs 1 when the tests share state outside the copy (a fixed port, a file, a database). The
 mutant timeout comes from one unloaded baseline run, so after the parallel phase each mutant that timed out is run
@@ -840,7 +840,7 @@ def parse_args(argv):
     parser.add_argument('--max-mutants', type=int, default=None, help='total cap of mutants in this review (default 30, '
                         'or `mutate_max` in .claude/orion.json); the rest is reported as skipped')
     parser.add_argument('--jobs', type=int, default=None, help='mutants tested at the same time; each job is one full copy of '
-                        'the project on disk (default: half the CPUs, at least 1, or `mutate_jobs` in .claude/orion.json). '
+                        'the project on disk (default: half the logical processors (threads), at least 1, or `mutate_jobs` in .claude/orion.json). '
                         'Use --jobs 1 when the tests share outside state (a fixed port, a file, a database) or have their own '
                         'time limits (pytest-timeout, timing asserts): only timeouts are re-run alone, other failures under load count as killed')
     parser.add_argument('--timeout-factor', type=float, default=DEFAULT_TIMEOUT_FACTOR,
