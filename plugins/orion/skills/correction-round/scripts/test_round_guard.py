@@ -1449,6 +1449,218 @@ class AssertDiffDotnetAndJsTests(RepoCase):
         self.assertEqual(code, 0, out)
 
 
+class SkippedRegressionCliTests(unittest.TestCase):
+    """Finding I1: red-green must not approve a run in which the regression test was skipped. Real CLI, real unittest."""
+
+    GUARD = Path(rg.__file__)
+    BUGGY_ADD = "def add(a, b):\n    return a - b\n"
+    FIXED_ADD = "def add(a, b):\n    return a + b\n"
+    GONE_ADD = "# Optional feature is unavailable in this build.\n"
+    GATED = (  # the reproduction of finding I1: an unchanged test with a skip condition
+        "import unittest\nimport calc\n\n"
+        '@unittest.skipUnless(hasattr(calc, "add"), "optional feature unavailable")\n'
+        "class OptionalFeatureTest(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        '        self.assertEqual(calc.add(2, 3), 5, "WRONG_SUM")\n')
+    MIXED = (  # the regression test is skipped, another one still runs and passes
+        "import unittest\nimport calc\n\n"
+        "class MixedTest(unittest.TestCase):\n"
+        "    def test_other(self):\n        self.assertTrue(True)\n\n"
+        '    @unittest.skipUnless(hasattr(calc, "add"), "optional feature unavailable")\n'
+        "    def test_add(self):\n"
+        '        self.assertEqual(calc.add(2, 3), 5, "WRONG_SUM")\n')
+    SKIPPED_ELSEWHERE = (  # a skip that exists before and after the fix is not the regression
+        "import unittest\nimport calc\n\n"
+        "class SteadyTest(unittest.TestCase):\n"
+        '    @unittest.skip("always skipped")\n'
+        '    def test_other(self):\n        self.fail("never runs")\n\n'
+        "    def test_add(self):\n"
+        '        self.assertEqual(calc.add(2, 3), 5, "WRONG_SUM")\n')
+
+    def setUp(self) -> None:
+        base = os.environ.get("ROUND_GUARD_TEST_DIR") or None
+        self.tmp = Path(tempfile.mkdtemp(prefix="rg-skip-", dir=base)).resolve()
+        self.repo, self.work = self.tmp / "repo", self.tmp / "work"
+        self.repo.mkdir()
+        self.work.mkdir()
+
+    def tearDown(self) -> None:
+        rg.remove_tree(self.tmp, self.tmp.parent)
+
+    def verdict(self, test_source: str, fixed_calc: str, cmd_tail: tuple[str, ...] = ("-m", "unittest", "test_optional")):
+        (self.repo / "calc.py").write_text(self.BUGGY_ADD, encoding="utf-8")
+        (self.repo / "test_optional.py").write_text(test_source, encoding="utf-8")
+        for args in (("init", "-q"), ("add", "-A"),
+                     ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")):
+            run_git(self.repo, *args)
+        (self.repo / "calc.py").write_text(fixed_calc, encoding="utf-8")
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        result = subprocess.run(
+            [PY, "-B", "-I", str(self.GUARD), "red-green", "--base-commit", "HEAD", "--workdir", str(self.work),
+             "--expect", "WRONG_SUM", "--overlay", "test_optional.py", "--", PY, "-B", *cmd_tail],
+            cwd=self.repo, capture_output=True, text=True, env=env, timeout=120)
+        return result.returncode, result.stdout + result.stderr
+
+    def test_the_reproduction_with_a_skipped_regression_is_rejected(self):  # A1, A5
+        code, out = self.verdict(self.GATED, self.GONE_ADD)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("REGRESSION SKIPPED", out)
+        self.assertNotIn("RED-GREEN OK", out)
+
+    def test_a_genuinely_fixed_regression_is_still_green(self):  # A2, A5
+        code, out = self.verdict(self.GATED, self.FIXED_ADD)
+        self.assertEqual(code, 0, out)
+        self.assertIn("RED-GREEN OK", out)
+
+    def test_a_skipped_regression_next_to_a_passing_test_is_rejected(self):  # A3 mixed: the total stays positive
+        code, out = self.verdict(self.MIXED, self.GONE_ADD)
+        self.assertEqual(code, 1, out)
+        self.assertIn("REGRESSION SKIPPED", out)
+
+    def test_a_test_skipped_before_and_after_does_not_block_a_real_fix(self):  # A4
+        code, out = self.verdict(self.SKIPPED_ELSEWHERE, self.FIXED_ADD)
+        self.assertEqual(code, 0, out)
+        self.assertIn("RED-GREEN OK", out)
+
+    def test_a_filter_that_leaves_zero_tests_is_not_green(self):  # A3 zero tests
+        code, out = self.verdict(self.GATED, self.FIXED_ADD, ("-m", "unittest", "-k", "nothing_matches", "test_optional"))
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("RED-GREEN OK", out)
+
+
+class SkipDetectionPerRunnerTests(unittest.TestCase):
+    """red_green_verdict on the summary each supported runner prints (finding I1)."""
+
+    EXPECT = re.compile("boom detail")
+    # runner: (summary of the red run, summary of a run where the regression ran, summary where it was skipped)
+    RUNNERS = {
+        "unittest": ("Ran 1 test in 0.001s\n\nFAILED (failures=1)\n", "Ran 1 test in 0.001s\n\nOK\n",
+                     "Ran 1 test in 0.000s\n\nOK (skipped=1)\n"),
+        "unittest mixed": ("Ran 2 tests in 0.001s\n\nFAILED (failures=1)\n", "Ran 2 tests in 0.001s\n\nOK\n",
+                           "Ran 2 tests in 0.001s\n\nOK (skipped=1)\n"),
+        "pytest": ("=== 1 failed, 1 passed in 0.10s ===\n", "=== 2 passed in 0.10s ===\n",
+                   "=== 1 passed, 1 skipped in 0.10s ===\n"),
+        "pytest quiet": ("1 failed in 0.10s\n", "1 passed in 0.10s\n", "1 skipped in 0.01s\n"),
+        "pytest xfail": ("1 failed in 0.10s\n", "1 passed in 0.10s\n", "1 xfailed in 0.01s\n"),
+        "pytest deselected": ("1 failed, 1 passed in 0.10s\n", "2 passed in 0.10s\n",
+                              "1 passed, 1 deselected in 0.10s\n"),
+        "vstest": ("Failed!  - Failed:     1, Passed:     1, Skipped:     0, Total:     2, Duration: 4 ms - A.dll\n",
+                   "Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2, Duration: 4 ms - A.dll\n",
+                   "Passed!  - Failed:     0, Passed:     1, Skipped:     1, Total:     2, Duration: 4 ms - A.dll\n"),
+        "mtp": ("Test run summary: Failed!\n  total: 2\n  failed: 1\n  succeeded: 1\n  skipped: 0\n  duration: 1s\n",
+                "Test run summary: Passed!\n  total: 2\n  failed: 0\n  succeeded: 2\n  skipped: 0\n  duration: 1s\n",
+                "Test run summary: Passed!\n  total: 2\n  failed: 0\n  succeeded: 1\n  skipped: 1\n  duration: 1s\n"),
+        "vitest": ("      Tests  1 failed | 1 passed (2)\n", "      Tests  2 passed (2)\n",
+                   "      Tests  1 passed | 1 skipped (2)\n"),
+        "vitest todo": ("      Tests  1 failed | 1 passed (2)\n", "      Tests  2 passed (2)\n",
+                        "      Tests  1 passed | 1 todo (2)\n"),
+        "jasmine": ("2 specs, 1 failure\n", "2 specs, 0 failures\n", "2 specs, 0 failures, 1 pending spec\n"),
+        "karma": ("Chrome 1 (Win): Executed 1 of 2 (1 FAILED) (0 secs / 0 secs)\n"
+                  "Chrome 1 (Win): Executed 2 of 2 (1 FAILED) (0 secs / 0 secs)\n",
+                  "Chrome 1 (Win): Executed 2 of 2 SUCCESS (0 secs / 0 secs)\n",
+                  "Chrome 1 (Win): Executed 0 of 2 (skipped 1) SUCCESS (0 secs / 0 secs)\n"
+                  "Chrome 1 (Win): Executed 1 of 2 (skipped 1) SUCCESS (0 secs / 0 secs)\n"),
+    }
+
+    def verdict(self, old: str, new: str, new_code: int = 0) -> str:
+        return rg.red_green_verdict((1, "  Error Message:\n   boom detail\n  Stack Trace:\n" + old), (new_code, new),
+                                    self.EXPECT, [])
+
+    def test_a_run_where_the_regression_executed_is_green(self):
+        for name, (old, ran, _) in self.RUNNERS.items():
+            with self.subTest(runner=name):
+                self.assertEqual(self.verdict(old, ran), "RED-GREEN OK")
+
+    def test_a_run_where_the_regression_was_skipped_is_never_green(self):
+        for name, (old, _, skipped) in self.RUNNERS.items():
+            with self.subTest(runner=name):
+                verdict = self.verdict(old, skipped)
+                self.assertTrue(verdict.startswith(("REGRESSION SKIPPED", "NO TESTS RAN")), verdict)
+
+    def test_all_skipped_and_zero_test_runs_are_never_green(self):
+        cases = {
+            "unittest all skipped": "Ran 1 test in 0.0s\n\nOK (skipped=1)\n",
+            "unittest zero": "Ran 0 tests in 0.0s\n\nOK\n",
+            "pytest all skipped": "3 skipped in 0.01s\n",
+            "vstest zero": "Passed!  - Failed:     0, Passed:     0, Skipped:     0, Total:     0\n",
+            "mtp all skipped": "Test run summary: Passed!\n  total: 1\n  failed: 0\n  succeeded: 0\n  skipped: 1\n",
+            "jasmine all pending": "1 spec, 0 failures, 1 pending spec\n",
+        }
+        for name, new in cases.items():
+            with self.subTest(case=name):  # also when the old run has no recognised summary to compare with
+                self.assertNotEqual(rg.red_green_verdict((1, "boom detail"), (0, new), self.EXPECT, []), "RED-GREEN OK")
+                self.assertNotEqual(self.verdict("Ran 1 test in 0.0s\n\nFAILED (failures=1)\n", new), "RED-GREEN OK")
+
+    def test_a_solution_with_an_empty_test_project_still_counts_when_the_regression_ran(self):  # A4
+        empty = "Passed!  - Failed:     0, Passed:     0, Skipped:     0, Total:     0, Duration: 1 ms - Empty.dll\n"
+        red = "Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 1 ms - A.dll\n" + empty
+        green = "Passed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1, Duration: 1 ms - A.dll\n" + empty
+        self.assertEqual(self.verdict(red, green), "RED-GREEN OK")
+        skipped = "Passed!  - Failed:     0, Passed:     0, Skipped:     1, Total:     1, Duration: 1 ms - A.dll\n" + empty
+        self.assertIn("REGRESSION SKIPPED", self.verdict(red, skipped))
+
+    def test_an_unrelated_skip_present_in_both_runs_is_not_blamed(self):
+        red = "Ran 3 tests in 0.0s\n\nFAILED (failures=1, skipped=1)\n"
+        green = "Ran 3 tests in 0.0s\n\nOK (skipped=1)\n"
+        self.assertEqual(self.verdict(red, green), "RED-GREEN OK")
+
+    def test_counts_are_exact_per_runner_from_the_real_fixtures(self):  # correction round 1, finding 2
+        expected = {"vstest_xunit": (4, 1), "vstest_nunit": (4, 1), "vstest_mstest": (4, 1), "mtp_mstest": (4, 1),
+                    "mtp_xunit3": (4, 2), "vitest": (4, 1), "jasmine": (4, 1), "karma": (4, 1)}
+        for name, pair in expected.items():
+            with self.subTest(runner=name):
+                self.assertEqual(rg.test_counts(fixture(name)), pair, f"COUNTS {name}")
+
+    def test_counts_are_exact_for_every_word_a_runner_prints(self):  # correction round 1, finding 2
+        mtp = "Test run summary: Failed!\n  total: 7\n  failed: 2\n  succeeded: 3\n  skipped: 2\n  duration: 1s\n"
+        cases = {
+            "unittest": ("Ran 10 tests in 0.1s\n\nFAILED (failures=1, skipped=3)\n", (7, 3)),
+            "pytest": ("=== 1 failed, 2 passed, 3 skipped, 4 xfailed, 5 xpassed, 6 errors, 7 deselected in 1.5s ===\n", (8, 7)),
+            "pytest one error": ("1 failed, 1 error in 0.1s\n", (1, 0)),
+            "vstest sums projects": ("Failed:     2, Passed:     3, Skipped:     4, Total:     9\n"
+                                     "Failed:     1, Passed:     1, Skipped:     1, Total:     3\n", (7, 5)),
+            "mtp": (mtp, (5, 2)),
+            "mtp tl:on one line": ("Test summary: total: 7, failed: 2, succeeded: 3, skipped: 2, duration: 0.6s\n", (5, 2)),
+            "vitest": ("      Tests  2 failed | 3 passed | 1 skipped | 4 todo (10)\n", (5, 5)),
+            "jest": ("Tests:       1 skipped, 2 passed, 3 total\n", (2, 1)),
+            "jasmine": ("6 specs, 1 failure, 2 pending specs\n", (4, 2)),
+            "karma last line only": ("Chrome 1 (Win): Executed 1 of 9 (skipped 2)\n"
+                                     "Chrome 1 (Win): Executed 5 of 9 (1 FAILED) (skipped 2)\n", (5, 2)),
+            "karma no skipped part": ("Chrome 1: Executed 2 of 2 SUCCESS\n", (2, 0)),
+            "karma two browsers": ("Chrome 1: Executed 3 of 4 (skipped 1) SUCCESS\n"
+                                   "Firefox 2: Executed 2 of 4 (skipped 2) SUCCESS\n", (5, 3)),
+            "no summary": ("some output\n", None),
+        }
+        for name, (text, pair) in cases.items():
+            with self.subTest(runner=name):
+                self.assertEqual(rg.test_counts(text), pair, f"COUNTS {name}")
+
+    def test_karma_executed_already_excludes_skipped(self):  # correction round 1, finding 1
+        all_skipped = "Chrome 1 (Win): Executed 0 of 1 (skipped 1) SUCCESS (0 secs / 0 secs)\n"
+        self.assertEqual(rg.test_counts(all_skipped), (0, 1), "KARMA SKIPPED SUBTRACTED TWICE")
+        verdict = rg.red_green_verdict((1, "E   AssertionError: boom detail\n"), (0, all_skipped), self.EXPECT, [])
+        self.assertTrue(verdict.startswith("REGRESSION SKIPPED"), f"KARMA ALL SKIPPED PASSED: {verdict}")
+        red = "Chrome 1 (Win) s FAILED\n\tboom detail\nChrome 1 (Win): Executed 1 of 2 (1 FAILED) (skipped 1) ERROR\n"
+        green = "Chrome 1 (Win): Executed 1 of 2 (skipped 1) SUCCESS\n"
+        self.assertEqual(rg.red_green_verdict((1, red), (0, green), self.EXPECT, []), "RED-GREEN OK",
+                         "KARMA UNRELATED SKIP REJECTED")
+
+    def test_a_pytest_error_is_not_an_executed_test(self):  # correction round 1, finding 3
+        red = "1 failed, 1 error in 0.1s\n"
+        self.assertEqual(self.verdict(red, "1 passed in 0.1s\n"), "RED-GREEN OK", "PYTEST ERROR COUNTED AS EXECUTED")
+
+    def test_the_one_line_dotnet_terminal_logger_summary_is_read(self):  # sealed attack case tl:on
+        red = "Ran 1 test in 0.0s\n\nFAILED (failures=1)\n"
+        new = "Test summary: total: 1, failed: 0, succeeded: 0, skipped: 1, duration: 0.6s\n"
+        self.assertTrue(self.verdict(red, new).startswith(("REGRESSION SKIPPED", "NO TESTS RAN")), "TL ON SKIPPED PASSED")
+
+    def test_the_verdict_tells_the_worker_how_to_fix_it(self):
+        old, _, skipped = self.RUNNERS["unittest mixed"]
+        text = self.verdict(old, skipped)
+        self.assertIn("skipped 1 test(s), 0 before the fix", text)
+        self.assertIn("Check skip decorators", text)
+
+
 class OldPythonTest(unittest.TestCase):
     def test_python_older_than_3_11_stops_with_a_clear_message(self):
         code = ("import runpy, sys; sys.version_info = (3, 10, 0, 'final', 0); "

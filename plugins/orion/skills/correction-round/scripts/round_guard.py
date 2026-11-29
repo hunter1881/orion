@@ -127,6 +127,83 @@ TESTS_RAN_RE = re.compile(
     r"|^\s*Tests\s+.*\b[1-9]\d* (?:passed|failed)"        # Vitest
     r"|\b[1-9]\d* specs?, \d+ failures?"                  # Jasmine
     r"|\bExecuted [1-9]\d* of \d+", re.MULTILINE)         # Karma
+# Executed and skipped test counts that a runner summary prints. A positive total proves nothing about the
+# regression test (a skip decorator turns it into "skipped" while other tests still run), so the verdict compares the
+# counts of the run before the fix with the counts of the run after it.
+_COUNT_PAIR_RE = re.compile(r"(\d+) (failed|passed|skipped|todo|errors?|xfailed|xpassed|deselected)\b")
+_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
+_UNITTEST_SKIPPED_RE = re.compile(r"^(?:OK|FAILED) \(.*\bskipped=(\d+)", re.MULTILINE)
+_PYTEST_SUMMARY_RE = re.compile(r"^[\s=]*(?:\d+ \w+(?:, )?)+ in \d[\d.]*s\b.*$", re.MULTILINE)
+_VSTEST_COUNTS_RE = re.compile(r"\bFailed:\s*(\d+), Passed:\s*(\d+), Skipped:\s*(\d+), Total:\s*\d+")
+_MTP_LINE_RE = re.compile(r"^Test summary: total: \d+, failed: (\d+), succeeded: (\d+), skipped: (\d+)", re.MULTILINE)  # dotnet --tl:on
+_MTP_BLOCK_RE = re.compile(r"^Test run summary:.*\n((?:[ \t]+\w+: .*\n?)+)", re.MULTILINE)
+_VITEST_JEST_RE = re.compile(r"^\s*Tests:?\s+(?!no tests)(.+?)(?:\s*\(\d+\)|, \d+ total)\s*$", re.MULTILINE)
+_JASMINE_RE = re.compile(r"^(\d+) specs?, \d+ failures?(?:, (\d+) pending specs?)?", re.MULTILINE)
+_KARMA_RE = re.compile(r"^(.*?)\bExecuted (\d+) of \d+(?: \(\d+ FAILED\))?(?: \(skipped (\d+)\))?", re.MULTILINE)
+
+
+def test_counts(text: str) -> tuple[int, int] | None:
+    """(executed, skipped) summed over every runner summary in the output, or None when none is recognised.
+
+    Executed means passed or failed; skipped also covers todo, pending and xfail (the test body proved nothing).
+    """
+    found = False
+    executed = skipped = 0
+    for match in _UNITTEST_RAN_RE.finditer(text):
+        found, executed = True, executed + int(match.group(1))
+    for match in _UNITTEST_SKIPPED_RE.finditer(text):
+        executed, skipped = executed - int(match.group(1)), skipped + int(match.group(1))
+    for line in _PYTEST_SUMMARY_RE.findall(text):
+        for number, word in _COUNT_PAIR_RE.findall(line):
+            found = True
+            if word in ("failed", "passed", "xpassed"):  # an error is a setup or teardown problem, not a run
+                executed += int(number)
+            elif word in ("skipped", "xfailed"):
+                skipped += int(number)
+    for failed, passed, skip in _VSTEST_COUNTS_RE.findall(text):
+        found, executed, skipped = True, executed + int(failed) + int(passed), skipped + int(skip)
+    for block in _MTP_BLOCK_RE.findall(text):
+        values = {key: int(number) for key, number in re.findall(r"(\w+): (\d+)", block)}
+        found = True
+        executed += values.get("failed", 0) + values.get("succeeded", 0)
+        skipped += values.get("skipped", 0)
+    for failed, passed, skip in _MTP_LINE_RE.findall(text):
+        found, executed, skipped = True, executed + int(failed) + int(passed), skipped + int(skip)
+    for body in _VITEST_JEST_RE.findall(text):
+        for number, word in _COUNT_PAIR_RE.findall(body):
+            found = True
+            if word in ("failed", "passed"):
+                executed += int(number)
+            elif word in ("skipped", "todo"):
+                skipped += int(number)
+    for specs, pending in _JASMINE_RE.findall(text):
+        found, executed, skipped = True, executed + int(specs) - int(pending or 0), skipped + int(pending or 0)
+    karma_last: dict[str, tuple[int, int]] = {}  # the progress line is reprinted; the last one per browser counts
+    for prefix, ran, skip in _KARMA_RE.findall(text):
+        karma_last[prefix] = (int(ran), int(skip or 0))  # Karma's "Executed X" is success + failed: it excludes skipped
+    for ran, skip in karma_last.values():
+        found, executed, skipped = True, executed + ran, skipped + skip
+    return (executed, skipped) if found else None
+
+
+def skipped_regression(old_out: str, new_out: str) -> str | None:
+    """Why the run after the fix cannot prove the regression test ran, or None when nothing points that way."""
+    new = test_counts(new_out)
+    if new is None:
+        return None
+    old = test_counts(old_out)
+    if new[0] <= 0:
+        return f"the run on the current code executed no test ({new[1]} skipped)"
+    if old is None:
+        return None
+    if new[1] > old[1]:
+        return (f"the run on the current code skipped {new[1]} test(s), {old[1]} before the fix "
+                f"(executed {new[0]}, {old[0]} before the fix)")
+    if new[0] < old[0]:
+        return f"the run on the current code executed {new[0]} test(s), {old[0]} before the fix ({new[1]} skipped)"
+    return None
+
+
 # Test, method, class and suite names: they appear in runner headers and in some messages ("Test method X threw").
 # Two groups: (1) Python `def test_x` and C# test methods, (2) the string of JS `it/test/describe(...)`.
 TEST_NAME_RE = re.compile(
@@ -470,6 +547,10 @@ def red_green_verdict(old: tuple[int | None, str], new: tuple[int | None, str], 
         return "RED FOR ANOTHER REASON: the old run failed, but not with the expected reason"
     if new_code != 0:
         return "NOT GREEN: the test still fails on the current code"
+    unproven = skipped_regression(old_out, new_out)
+    if unproven:
+        return (f"REGRESSION SKIPPED: {unproven}; a skipped or missing test is not green. Check skip decorators, "
+                "conditions and the test filter, so the regression test runs and passes on the current code")
     return "RED-GREEN OK"
 
 
