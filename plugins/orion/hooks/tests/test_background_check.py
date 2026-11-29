@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -1036,3 +1037,367 @@ def test_windows_reader_reads_the_age_of_a_parent_that_is_not_itself_a_candidate
     plain_parents = {by_pid[p.ppid] for p in procs if p.cmd is not None and p.ppid in by_pid
                      and by_pid[p.ppid].cmd is None}
     assert any(q.age_s is not None for q in plain_parents)
+
+
+# ---------------------------------------------------------------- quoted secret values with spaces (finding I2)
+# Every value below is fictitious. The fragments must be absent from the emitted message, not only from redact().
+
+QUOTED_SECRET_CASES = [
+    # the three reported cases
+    ('python sync.py --pass "lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ("python sync.py --pass='lead exposed-suffix'", ('lead', 'exposed-suffix')),
+    ("mysql -u root -p'lead exposed-suffix' db", ('lead', 'exposed-suffix')),
+    # the control and the other spellings of the same family
+    ('python sync.py --password "lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ('python sync.py --pass="lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ("python sync.py --pass 'lead exposed-suffix'", ('lead', 'exposed-suffix')),
+    ('python sync.py -pass="lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ('python sync.py --pass = "lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ('mysql -p"lead exposed-suffix" db', ('lead', 'exposed-suffix')),
+    ('mysqldump -uroot -p"lead exposed-suffix" db', ('lead', 'exposed-suffix')),
+    ("python sync.py --password='lead exposed-suffix'", ('lead', 'exposed-suffix')),
+    ("python sync.py --api-key 'lead exposed-suffix' --port 80", ('lead', 'exposed-suffix')),
+    ('python sync.py --secret="lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ("python sync.py password='lead exposed-suffix'", ('lead', 'exposed-suffix')),
+    ('python sync.py --token "lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ('curl -H "Authorization: Bearer lead exposed-suffix" https://x', ('exposed-suffix',)),
+    ("curl -H 'Authorization: lead exposed-suffix' https://x", ('lead', 'exposed-suffix')),
+    ('curl --oauth2-bearer "lead exposed-suffix" https://x', ('lead', 'exposed-suffix')),
+    ('echo Bearer "lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    # escaped quotes, doubled quotes (Windows), adjacent quoted pieces
+    (r'python sync.py --pass "lead \"exposed-suffix\" tail-part"', ('lead', 'exposed-suffix', 'tail-part')),
+    (r"python sync.py --pass 'lead \'exposed-suffix\' tail-part'", ('lead', 'exposed-suffix', 'tail-part')),
+    ('python sync.py --pass "lead ""exposed-suffix"" tail-part"', ('lead', 'exposed-suffix', 'tail-part')),
+    ('python sync.py --pass "lead"exposed-suffix', ('lead', 'exposed-suffix')),
+    ("python sync.py --pass lead'exposed suffix'", ('lead', 'exposed', 'suffix')),
+    (r'bash -c "python sync.py --pass \"lead exposed-suffix\""', ('lead', 'exposed-suffix')),
+    # an unterminated quote hides everything to the end of the line
+    ('python sync.py --pass "lead exposed-suffix', ('lead', 'exposed-suffix')),
+    ("python sync.py --pass 'lead exposed-suffix --port 80", ('lead', 'exposed-suffix')),
+    ("mysql -u root -p'lead exposed-suffix", ('lead', 'exposed-suffix')),
+    ('python sync.py --pass "lead exposed-suffix\\', ('lead', 'exposed-suffix')),
+    ('python sync.py --pass "', ()),
+    # the secret sits inside an argument that is quoted as a whole
+    ('env "DB_PASSWORD=lead exposed-suffix" ./run', ('lead', 'exposed-suffix')),
+    ("env 'API_TOKEN=lead exposed-suffix' ./run", ('lead', 'exposed-suffix')),
+    ('curl --header "X-Api-Key: lead exposed-suffix" https://x', ('lead', 'exposed-suffix')),
+    ('python sync.py "--pass=lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ('bash -c "run.sh password=lead exposed-suffix"', ('lead', 'exposed-suffix')),
+    ('run.sh {"token": "lead exposed-suffix"}', ('lead', 'exposed-suffix')),
+]
+
+
+@pytest.mark.parametrize('cmd,fragments', QUOTED_SECRET_CASES)
+def test_quoted_secret_with_spaces_is_fully_hidden_in_the_message(cmd, fragments):
+    text = bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    assert '***' in text
+    for fragment in fragments:
+        assert fragment not in text, f'{fragment!r} leaked from {cmd!r}'
+
+
+def test_the_hook_output_hides_a_quoted_password_from_a_synthetic_process_table(monkeypatch, tmp_path):
+    leaky = [proc(7, 'python', cmd='python sync.py --pass "lead exposed-suffix" --verbose', ppid=999),
+             proc(8, 'python', cmd="python sync.py --pass='lead exposed-suffix'", ppid=999),
+             proc(9, 'bash', cmd="mysql -p'lead exposed-suffix' db; " + LOOP, ppid=999)]
+    for payload in ({'hook_event_name': 'SubagentStop'}, {'hook_event_name': 'SessionStart'},
+                    {'hook_event_name': 'PostToolUse', 'tool_response': {'status': 'completed'}}):
+        code, out = run_main(lambda: leaky, payload, tmp_path, monkeypatch)
+        event = payload['hook_event_name']
+        assert code == 0 and 'PID 7' in out and 'PID 8' in out and 'PID 9' in out, event
+        assert 'lead' not in out and 'exposed-suffix' not in out, event
+        assert '--pass *** --verbose' in out, event  # the rest of the command stays readable
+
+
+@pytest.mark.parametrize('cmd,expected', [
+    ('python sync.py --pass "a b" --verbose --name "my project"', 'python sync.py --pass *** --verbose --name "my project"'),
+    ("python sync.py --pass 'a b' --out 'my out dir/x.txt'", "python sync.py --pass *** --out 'my out dir/x.txt'"),
+    ('mysql -p"a b" --database "my db" -e "select 1"', 'mysql -p*** --database "my db" -e "select 1"'),
+    ('python sync.py --token "a b" --label "two words" --n 3', 'python sync.py --token *** --label "two words" --n 3'),
+    ('python sync.py --pass "a b""c d" --keep "x y"', 'python sync.py --pass *** --keep "x y"'),
+    ('git commit -m "fix the loader" --owner "A B <a@b.c>"', 'git commit -m "fix the loader" --owner "A B <a@b.c>"'),
+    ("python -c 'print(\"hello world\")' --mode fast", "python -c 'print(\"hello world\")' --mode fast"),
+    ('curl -H "Accept: application/json" "https://host/a b"', 'curl -H "Accept: application/json" "https://host/a b"'),
+])
+def test_ordinary_quoted_arguments_stay_readable(cmd, expected):
+    assert bc.redact(cmd) == expected
+    assert expected in bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+
+
+def test_a_secret_cut_by_the_length_limit_inside_quotes_is_still_hidden():
+    cmd = 'x' * 1990 + ' --pass "lead exposed-suffix and more text"'
+    assert 'lead' not in bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    cmd = 'x' * 180 + ' --pass "lead exposed-suffix and more text"'
+    text = bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    assert 'lead' not in text and 'exposed' not in text
+
+
+@pytest.mark.parametrize('cmd', ['--pass ' + '"' * 1500, '--pass "' + 'a \\' * 900, 'password=' + "'" * 1500,
+                                 '"' * 800 + ' token=' + '"a b' * 300])
+def test_quote_heavy_input_is_redacted_fast(cmd):
+    import time
+    start = time.monotonic()
+    bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    assert time.monotonic() - start < 1.0
+
+
+# ---------------------------------------------------------------- correction round 1 (finding I2, reviewer findings)
+# Fictitious values; fragments are checked on the emitted message.
+
+QUOTED_NAME_CASES = [  # a quote or an escaped quote between the secret name and its value
+    (r'curl -d "{\"password\":\"lead-xsecret\"}" https://h', ('lead-xsecret',)),
+    (r'curl -d "{\"api_token\": \"lead exposed\"}" https://h', ('lead', 'exposed')),
+    ('curl -d \'{"api_token": "lead exposed"}\' https://h', ('lead', 'exposed')),
+    ('tool "--api-key" "lead exposed"', ('lead', 'exposed')),
+    ('tool "--password" lead-xsecret', ('lead-xsecret',)),
+    ("tool '--token' 'lead exposed'", ('lead', 'exposed')),
+    ('tool "--secret" \'lead exposed\'', ('lead', 'exposed')),
+    ('tool "--pass" "lead exposed"', ('lead', 'exposed')),
+    ("tool '--pass' 'lead exposed'", ('lead', 'exposed')),
+    ('tool "--pass"="lead exposed"', ('lead', 'exposed')),
+    ('tool "--credential": lead-xsecret', ('lead-xsecret',)),
+    ('tool --password " lead exposed"', ('lead', 'exposed')),  # a value that starts with a space
+]
+
+
+@pytest.mark.parametrize('cmd,fragments', QUOTED_NAME_CASES)
+def test_a_quoted_secret_name_does_not_expose_its_value(cmd, fragments):
+    text = bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    assert '***' in text
+    for fragment in fragments:
+        assert fragment not in text, f'{fragment!r} leaked from {cmd!r}'
+
+
+def test_a_quoted_name_that_is_not_secret_stays_readable():
+    cmd = 'tool "--name" "my project" "--mode" fast'
+    assert bc.redact(cmd) == cmd
+
+
+@pytest.mark.parametrize('cmd,fragments,visible', [
+    ('tool "DB_PASSWORD=lead ""exposed"" tail-part" next-arg', ('lead', 'exposed', 'tail-part'), 'next-arg'),
+    ("sh -c 'API_TOKEN=lead ''exposed'' tail-part' next-arg", ('lead', 'exposed', 'tail-part'), 'next-arg'),
+    ('tool "X-Api-Key: lead ""exposed"" tail-part" next-arg', ('lead', 'exposed', 'tail-part'), 'next-arg'),
+])
+def test_a_doubled_quote_inside_a_whole_quoted_argument_does_not_end_the_secret(cmd, fragments, visible):
+    text = bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    for fragment in fragments:
+        assert fragment not in text, f'{fragment!r} leaked from {cmd!r}'
+    assert visible in text
+
+
+@pytest.mark.parametrize('cmd,expected', [
+    # an escaped quote before the name keeps the quote open (the scan skips the backslash pair)
+    (r'sh -c "echo \" DB_PASSWORD=lead exposed"', r'sh -c "echo \" DB_PASSWORD=***"'),
+    # an escaped quote inside the value does not close it, and the next argument stays readable
+    (r'"DB_PASSWORD=lead \" exposed" next-arg', '"DB_PASSWORD=***" next-arg'),
+    (r'"DB_PASSWORD=lead exposed\"" next-arg', '"DB_PASSWORD=***" next-arg'),
+    # a quote that was closed before the name: nothing is open, so the value is not extended
+    (r'echo "x \"" DB_PASSWORD=lead exposed', r'echo "x \"" DB_PASSWORD=*** exposed'),
+    # a space form inside a quoted argument (a nested command) hides the rest of that argument (word redesign: the
+    # nested words cannot be trusted: a backtick or a literal backslash can end them early); outside quotes, the next
+    # word only
+    ('sh -c "tool --token lead exposed"', 'sh -c "tool --token ***"'),
+    ('echo Bearer lead exposed', 'echo Bearer *** exposed'),
+    # a value inside a quoted argument runs to the closing quote of that argument, never past it
+    ('''"password='lead exposed' tail-part"''', '"password=***"'),
+    # a Bearer scheme inside a quoted header value runs to the closing quote
+    ('curl -H "X-Hdr: Bearer lead exposed" next-arg', 'curl -H "X-Hdr: Bearer ***" next-arg'),
+])
+def test_the_escape_aware_quote_scan_is_exact(cmd, expected):
+    assert bc.redact(cmd) == expected
+
+
+# ---------------------------------------------------------------- correction round 2: the extent of a quoted secret
+# One scanner decides where a secret ends. Matrix: the quote at the start of the value, at its end, right after it,
+# doubled at the start, in the middle and at the end, and no closing quote; a later argument must stay readable.
+
+EXTENT_MATRIX = [  # (command, expected redact() output)
+    # a bare value that ends right at the closing quote (round 2 finding 1)
+    ('tool "DB_PASSWORD=abc" --name visible', 'tool "DB_PASSWORD=***" --name visible'),
+    # the closing ' is hidden too: the Windows C runtime reads it as part of the value
+    ("sh -c 'API_TOKEN=abc' --name visible", "sh -c 'API_TOKEN=*** --name visible"),
+    ('curl -H "X-Api-Key: abc" https://example.test/visible', 'curl -H "X-Api-Key: ***" https://example.test/visible'),
+    ('curl -H "Authorization: Bearer abc" https://example.test/visible',
+     'curl -H "Authorization: Bearer ***" https://example.test/visible'),
+    # glued text after the closing quote is the same shell word, so the same value (DB_PASSWORD=abc--name)
+    ('tool "DB_PASSWORD=abc"--name visible', 'tool "DB_PASSWORD=*** visible'),
+    ('tool "DB_PASSWORD=" --name visible', 'tool "DB_PASSWORD=***" --name visible'),  # an empty value
+    ('bash -c "mysql -pabc" --name visible', 'bash -c "mysql -p***" --name visible'),
+    ('tool "--pass=abc" --name visible', 'tool "--pass=***" --name visible'),
+    # the value has a quote of its own at its start, or at its end
+    ('''tool "DB_PASSWORD='LEAKA LEAKB'" --name visible''', 'tool "DB_PASSWORD=***" --name visible'),
+    ('''tool "DB_PASSWORD='LEAKA LEAKB' LEAKB" --name visible''', 'tool "DB_PASSWORD=***" --name visible'),
+    # C runtime: the ' is data, so it is hidden with the value
+    ('''tool 'DB_PASSWORD="LEAKA LEAKB"' --name visible''', "tool 'DB_PASSWORD=*** --name visible"),
+    # a doubled quote at the start, in the middle and at the end of the value (round 2 finding 2)
+    ('tool "DB_PASSWORD=""LEAKA"" LEAKB" --name visible', 'tool "DB_PASSWORD=***" --name visible'),
+    ('tool "DB_PASSWORD=LEAKA ""LEAKB"" LEAKB" --name visible', 'tool "DB_PASSWORD=***" --name visible'),
+    ('tool "DB_PASSWORD=LEAKA LEAKB""" --name visible', 'tool "DB_PASSWORD=***" --name visible'),
+    ("tool 'DB_PASSWORD=''LEAKA'' LEAKB' --name visible", "tool 'DB_PASSWORD=***' --name visible"),
+    ('tool --pass "LEAKA ""LEAKB"" LEAKB" --name visible', 'tool --pass *** --name visible'),
+    ('tool --pass ""LEAKA"" --name visible', 'tool --pass *** --name visible'),
+    # an escaped quote, an escaped backslash before the closing quote, a PowerShell backtick quote
+    (r'tool "DB_PASSWORD=LEAKA \" LEAKB" --name visible', 'tool "DB_PASSWORD=***" --name visible'),
+    (r'tool "DB_PASSWORD=LEAKA \\" --name visible', 'tool "DB_PASSWORD=***" --name visible'),
+    ('pwsh -c "tool -Password `"LEAKA LEAKB`"" --name visible', 'pwsh -c "tool -Password ***" --name visible'),
+    # no closing quote: hidden to the end of the text
+    ('tool "DB_PASSWORD=LEAKA LEAKB', 'tool "DB_PASSWORD=***'),
+    ('tool "DB_PASSWORD=LEAKA --name visible', 'tool "DB_PASSWORD=***'),
+    ("tool 'API_TOKEN=LEAKA LEAKB", "tool 'API_TOKEN=***"),
+    ("mysql -u root -p'LEAKA LEAKB", "mysql -u root -p***"),
+    ('tool "DB_PASSWORD=LEAKA \\', 'tool "DB_PASSWORD=***'),
+    # not inside a quote: a space form stops at the first space, a quoted value at its own closing quote
+    ('tool --token abc --name visible', 'tool --token *** --name visible'),
+    ('tool --pass "LEAKA LEAKB" --name visible', 'tool --pass *** --name visible'),
+    ("mysql -p'LEAKA LEAKB' --name visible", 'mysql -p*** --name visible'),
+    ('sh -c "tool --token abc --name visible"', 'sh -c "tool --token ***"'),  # nested: the rest of the argument
+    ('tool "--api-key" "LEAKA LEAKB" --name visible', 'tool "--api-key" *** --name visible'),
+]
+
+
+@pytest.mark.parametrize('cmd,expected', EXTENT_MATRIX)
+def test_a_quoted_secret_is_hidden_up_to_its_own_end_and_the_rest_stays_readable(cmd, expected):
+    assert bc.redact(cmd) == expected
+    text = bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    assert expected in text
+    for fragment in ('LEAKA', 'LEAKB', 'abc'):
+        assert fragment not in text, f'{fragment!r} leaked from {cmd!r}'
+
+
+# ---------------------------------------------------------------- correction round 3 (finding I2): shell-word redesign
+# Fictitious secrets marked QZ. Redaction masks whole shell words, read in four dialects (C runtime, sh, PowerShell,
+# lenient); a character is shown only when no reading puts it inside a secret.
+
+BT = chr(96)  # backtick
+AP = chr(39)  # apostrophe
+BS = chr(92)  # backslash
+
+WORD_CASES = [  # (finding, command line, '--name visible' must stay)
+    # finding 1: a PowerShell backtick must not swallow the closing quote of bash input
+    ('backtick', 'bash -c "x=' + BT + 'date' + BT + '" "DB_PASSWORD=QZ1 QZ2" --name visible', True),
+    ('backtick', 'bash -c "echo ' + BT + 'id' + BT + '"; tool "DB_PASSWORD=QZ3 QZ4" --name visible', True),
+    ('backtick', 'sh -c "tool --password ' + BT + 'cat f' + BT + '" "API_TOKEN=QZ5 QZ6" --name visible', True),
+    ('backtick', 'tool ' + BT + '"DB_PASSWORD=QZ7 QZ8" --name visible', True),
+    ('backtick', 'pwsh -c "tool -Password ' + BT + '"QZ9 QZ10' + BT + '"" --name visible', True),
+    # finding 2: the word goes on after the quote that closes the name's quoted piece
+    ('glued', 'bash -c tool ' + AP + '--password=' + AP + '"' + AP + '"' + AP + 'QZ40' + AP + ' --name visible', True),
+    ('glued', 'bash -c tool "--password="QZ41 --name visible', True),
+    ('glued', 'bash -c tool ' + AP + '--password=' + AP + 'QZ42 --name visible', True),
+    ('glued', 'bash -c export DB_PASSWORD=""QZ43 --name visible', True),
+    ('glued', 'curl -H "X-Api-Key: "QZ44 --name visible', True),
+    ('glued', 'tool "--pass="QZ45 --name visible', True),
+    # finding 3: a quoted mysql -p argument
+    ('mysql', 'mysql "-pQZ46 QZ47" --name visible', True),
+    ('mysql', 'bash -c mysql ' + AP + '-pQZ48' + BS + AP + ' --name visible', False),  # lenient: \' runs to the end
+    ('mysql', 'mysql "-pQZ49" --name visible', True),
+    ('mysql', 'mariadb -u root "-pQZ50 QZ51" --name visible', True),
+    ('mysql', 'mysql ' + AP + '-p QZ52' + AP + ' --name visible', True),
+]
+
+
+@pytest.mark.parametrize('finding,cmd,keeps', WORD_CASES)
+def test_a_secret_in_any_shell_word_form_is_hidden_in_the_message(finding, cmd, keeps):
+    text = bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    leaked = re.findall(r'QZ\d+', text)
+    assert not leaked, f'{leaked} leaked ({finding}) from {cmd!r}'
+    assert '***' in text and ('--name visible' in text or not keeps)
+
+
+DIALECT_GUARDS = {  # each reading is needed: without it, this fictitious line leaks
+    'windows-crt': 'tool it' + AP + 's --password "QZ1 ' + AP + 'QZ2 QZ3" --name visible',
+    'posix-sh': AP + 'a' + BS + AP + ' it' + BS + AP + 's --password ' + AP + 'QZ1 QZ2' + AP + ' --name visible',
+    'powershell': 'pwsh -c "tool -Password ' + BT + '"QZ9 QZ10' + BT + '"" --name visible',
+    'lenient': 'python sync.py --pass ' + AP + 'QZ1 ' + BS + AP + ' QZ2' + AP + ' --name visible',
+}
+
+
+@pytest.mark.parametrize('dialect', sorted(DIALECT_GUARDS))
+def test_every_dialect_reading_is_needed(dialect, monkeypatch):
+    cmd = DIALECT_GUARDS[dialect]
+    assert 'QZ' not in bc.redact(cmd)
+    monkeypatch.setattr(bc, 'DIALECTS', tuple(d for d in bc.DIALECTS if d.name != dialect))
+    assert 'QZ' in bc.redact(cmd), f'{dialect} no longer needed: update the guard'
+
+
+def test_the_hook_output_hides_every_word_form_from_a_synthetic_process_table(monkeypatch, tmp_path):
+    table = [proc(20 + i, 'bash', cmd=cmd + '; ' + LOOP, ppid=999) for i, (_, cmd, _) in enumerate(WORD_CASES[:5])]
+    for payload in ({'hook_event_name': 'SubagentStop'}, {'hook_event_name': 'SessionStart'},
+                    {'hook_event_name': 'PostToolUse', 'tool_response': {'status': 'completed'}}):
+        code, out = run_main(lambda: table, payload, tmp_path, monkeypatch)
+        event = payload['hook_event_name']
+        assert code == 0 and all(f'PID {20 + i}' in out for i in range(5)), event
+        assert not re.findall(r'QZ\d+', out), event
+        assert out.count('--name visible') == 5, event
+
+
+# finding 4: boundaries of the length cuts and a separator as the last character
+@pytest.mark.parametrize('cmd,expected', [
+    ('tool "DB_PASSWORD=QZ60 "', 'tool "DB_PASSWORD=***"'),  # the closing quote is the last character
+    ('tool "DB_PASSWORD=QZ60 ""', 'tool "DB_PASSWORD=***'),  # a doubled quote at the very end: still open
+    ('tool DB_PASSWORD=', 'tool DB_PASSWORD='),
+    ('tool --password', 'tool --password'),
+    ('tool --password =', 'tool --password ='),
+    ('tool "X-Api-Key:', 'tool "X-Api-Key:'),
+    ('mysql -p', 'mysql -p'),
+    ('tool --password=' + BS, 'tool --password=***'),
+])
+def test_a_secret_at_the_end_of_the_text_is_hidden(cmd, expected):
+    assert bc.redact(cmd) == expected
+
+
+def test_a_doubled_quote_cut_by_the_input_limit_keeps_the_secret_hidden():
+    head = 'x' * 150 + ' tool "DB_PASSWORD=QZ61 '
+    cmd = head + 'y' * (bc.MAX_REDACT_INPUT - len(head) - 1) + '""QZ62 QZ63" --name visible'
+    assert cmd[bc.MAX_REDACT_INPUT - 1:bc.MAX_REDACT_INPUT + 1] == '""'  # the cut splits the doubled pair
+    text = bc.message([proc(1, 'bash', cmd=cmd)], HOUR)
+    assert not re.findall(r'QZ\d+', text) and '***' in text
+
+
+def test_a_secret_name_as_the_last_word_before_the_input_limit():
+    cmd = 'x' * (bc.MAX_REDACT_INPUT - len(' --password')) + ' --password QZ64 QZ65'
+    assert bc._flat(cmd).endswith('...') and 'QZ' not in bc.redact(cmd[:bc.MAX_REDACT_INPUT])
+
+
+def _fuzz_secret(rnd):
+    glue = [' ', '"', AP, BS, BS + '"', '""', AP + AP, BT, BT + '"', '=', ':', ' "', '" ', BS + BS, BS + ' ']
+    parts = [rnd.choice(glue)] if rnd.random() < .5 else []
+    for _ in range(rnd.randint(1, 4)):
+        parts += ['QZ' + str(rnd.randint(10, 99)), rnd.choice(glue)]
+    return ''.join(parts).rstrip() or 'QZ00'
+
+
+FUZZ_FORMS = [
+    lambda s: ['tool', '--password', s, '--name', 'visible'],
+    lambda s: ['tool', 'DB_PASSWORD=' + s, '--name', 'visible'],
+    lambda s: ['tool', '--pass', s, '--name', 'visible'],
+    lambda s: ['mysql', '-p' + s, '--name', 'visible'],
+    lambda s: ['curl', '-H', 'Authorization: Bearer ' + s, '--name', 'visible'],
+    lambda s: ['tool', '--api-key:' + s, '--name', 'visible'],
+]
+FUZZ_QUOTING = [subprocess.list2cmdline, lambda a: subprocess.list2cmdline(['bash', '-c', shlex.join(a)]),
+                lambda a: 'bash -c ' + shlex.join(a)]
+
+
+def test_quoted_secrets_never_leak_under_random_quoting():
+    import random
+    rnd, leaks = random.Random(20261128), []
+    for _ in range(150):
+        secret = _fuzz_secret(rnd)
+        for form in FUZZ_FORMS:
+            for quote in FUZZ_QUOTING:
+                cmd = quote(form(secret))
+                if 'QZ' in bc.redact(cmd):
+                    leaks.append(cmd)
+    assert not leaks, f'{len(leaks)} quoted secrets leaked under random quoting, first: {leaks[:3]}'
+
+
+def test_an_ordinary_secret_keeps_the_next_argument_readable():
+    import random
+    rnd, lost = random.Random(7), []
+    for _ in range(150):
+        secret = ''.join('QZ%d%s' % (rnd.randint(10, 99), rnd.choice(' =:,-/')) for _ in range(3)).strip()
+        for form in FUZZ_FORMS:
+            for quote in (FUZZ_QUOTING[0], FUZZ_QUOTING[2]):
+                out = bc.redact(quote(form(secret)))
+                if 'QZ' in out or '--name visible' not in out:
+                    lost.append(out)
+    assert not lost, lost[:3]

@@ -29,6 +29,7 @@ PowerShell start-up cost); POSIX uses `ps -u <uid> -o pid=,ppid=,etime=,args=`. 
 Cost: one scan, about 0.1 s measured on Windows. Fail open: any error means exit 0 and no output.
 Threat table: docs/MONITORING.md.
 """
+import bisect
 import json
 import os
 import re
@@ -71,12 +72,40 @@ WAIT_LOOP = re.compile(
     r'|\bdo\s*\{.*?\bsleep\b',  # PowerShell: do { ... Start-Sleep } while (...)
     re.DOTALL | re.IGNORECASE)  # a plain word (wait-for-it, waiting for) followed by sleep is not a loop
 SECRET_MARKERS = r'(?:key|token|secret|passw|pwd|auth|bearer|credential)'
-REDACT_BEARER = re.compile(r'\bbearer\s+\S+', re.IGNORECASE)
-REDACT_MARKED = re.compile(r'([\w.-]*' + SECRET_MARKERS + r'[\w.-]*)(\s*[\x22\x27]?\s*[=:]\s*|\s+)'
-                           r'((?:(?:basic|bearer|digest|negotiate|ntlm|token)\s+)?'
-                           r'(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27|\S+))', re.IGNORECASE)  # \x22 is ", \x27 is '
-REDACT_PASS_FLAG = re.compile(r'((?<![\w-])--?pass(?![\w-])(?:\s*=\s*|\s+))\S+', re.IGNORECASE)  # --pass x, -pass=x
-REDACT_MYSQL_P = re.compile(r'(\bmysql\w*(?:\.exe)?\b[^|;&\n]*?(?-i:\s-p))(?=\S)\S+', re.IGNORECASE)  # -phunter2
+# Redaction masks whole shell WORDS; it does not guess with a regex where a value ends (three regex rounds each leaked a
+# new form). One tokenizer (words) splits the text: whitespace outside quotes separates words, a word is a run of glued
+# bare and quoted pieces, a doubled quote inside a quoted piece is literal, an unterminated quote runs to the end of the
+# text. Which characters escape and which quotes count depends on who built the line, and that is unknown, so the
+# text is read once per dialect below and a character is shown only when NO reading puts it inside a secret (a union
+# of masks: a wrong reading can only hide more). Sources and limits: docs/MONITORING.md, "Redaction".
+BACKSLASH = chr(92)
+BACKTICK = chr(96)
+
+
+class Dialect(NamedTuple):
+    name: str
+    quotes: str  # characters that open a quoted piece
+    escapes: dict  # escape character -> the characters it escapes ('' means any character)
+    escape_in_single: bool  # the escapes also work inside single quotes
+
+
+DIALECTS = (
+    Dialect('windows-crt', '"', {BACKSLASH: BACKSLASH + '"'}, False),  # C runtime argv: no single quotes
+    Dialect('posix-sh', '"\'', {BACKSLASH: ''}, False),  # sh/bash: single quotes are verbatim
+    Dialect('powershell', '"\'', {BACKTICK: '', BACKSLASH: BACKSLASH + '"'}, False),  # backtick escape (nested -c text)
+    Dialect('lenient', '"\'', {BACKSLASH: ''}, True),  # both quotes, a backslash escapes everywhere
+)
+WORD_SKIP = '"\'' + BACKSLASH + BACKTICK + ' \t'  # quote and escape syntax between a secret name and its separator
+NAME = re.compile(r'[\w.-]+')
+SECRET_NAME = re.compile(SECRET_MARKERS, re.IGNORECASE)
+PASS_FLAG = re.compile(r'--?pass', re.IGNORECASE)  # the whole name: --pass x, -pass=x (not --passthrough)
+AUTH_NAME = re.compile(r'auth', re.IGNORECASE)  # a header whose value starts with a scheme word (Bearer, Basic...)
+_SCHEMES = r'(?:basic|bearer|digest|negotiate|ntlm|token)'
+SCHEME = re.compile(r'[\s\x22\x27\\`]*' + _SCHEMES + r'\s+', re.IGNORECASE)
+SCHEME_WORD = re.compile(_SCHEMES, re.IGNORECASE)
+MYSQL = re.compile(r'\b(?:mysql|mariadb)\w*(?:\.exe)?\b', re.IGNORECASE)
+MYSQL_P = re.compile(r'(?:^|(?<=[\s\x22\x27\\`]))-p')  # after mysql; case-sensitive: -P is the port
+MAX_NEXT_WORDS = 3  # a space form may skip a lone '=' or ':' word and a scheme word before its value
 REDACT_URL_USER = re.compile(r'(\w+://)[^/\s@]+@')
 REDACT_URL_QUERY = re.compile(r'([?&][^=&\s]+)=[^&\s\x22\x27]*')
 MAX_REDACT_INPUT = 2000
@@ -434,15 +463,144 @@ def _age_text(seconds: float) -> str:
     return f'{minutes // 60} h {minutes % 60:02d} min' if minutes >= 60 else f'{minutes} min'
 
 
+class Word(NamedTuple):
+    start: int
+    end: int
+    close_open: int  # when the word ends with a closing quote: where that quoted piece opened; else -1
+
+
+def words(text: str, d: Dialect) -> list:
+    """Split text into shell words as dialect d reads it. Never fails: an unterminated quote runs to the end."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        start, quote, opened, close_open = i, None, -1, -1
+        while i < n:
+            c = text[i]
+            if quote is None and c.isspace():
+                break
+            close_open = -1  # only a closing quote that is the last character of the word counts
+            escaped = d.escapes.get(c)
+            if (escaped is not None and i + 1 < n and (quote != "'" or d.escape_in_single)
+                    and (not escaped or text[i + 1] in escaped)):
+                i += 2
+                continue
+            if quote is None:
+                if c in d.quotes:
+                    quote, opened = c, i
+            elif c == quote:
+                if text[i + 1:i + 2] == quote:  # doubled: a literal quote (C runtime, PowerShell); the same word in sh
+                    i += 2
+                    continue
+                quote, close_open = None, opened
+            i += 1
+        out.append(Word(start, i, close_open))
+    return out
+
+
+def _has_content(text: str, a: int, b: int) -> bool:
+    return any(c not in WORD_SKIP for c in text[a:b])
+
+
+def _value_end(w: Word, v: int) -> tuple:
+    """End of a value that starts at v inside word w: the end of the word, before its closing quote only when that
+    quoted piece opened before the value (`"DB_PASSWORD=x"` keeps its last quote, `-p"x"` does not). (end, kept)."""
+    kept = 0 <= w.close_open < v
+    return (w.end - 1 if kept else w.end), kept
+
+
+def _next_value(text: str, ws: list, j: int, auth: bool) -> list:
+    """Mask for a space form (`--password VALUE`): the whole next word, after a lone '=' or ':' word and, for an
+    authorization header, a scheme word."""
+    for k in range(j + 1, min(j + 1 + MAX_NEXT_WORDS, len(ws))):
+        w = ws[k]
+        core = text[w.start:w.end].strip('"\'')
+        if core in ('=', ':') or (auth and SCHEME_WORD.fullmatch(core)):
+            continue
+        return [(w.start, w.end)]
+    return []
+
+
+def _name_mask(text: str, ws: list, j: int, ne: int, auth: bool) -> list:
+    """Mask for one secret name that ends at ne inside word ws[j]."""
+    w = ws[j]
+    f, last_space = ne, -1
+    while f < w.end and text[f] in WORD_SKIP:
+        if text[f].isspace():
+            last_space = f
+        f += 1
+    if f >= w.end:  # the name ends the word (maybe inside quotes): the value is the next word
+        return _next_value(text, ws, j, auth)
+    if text[f] in '=:':  # name=value, name: value, "name"="value", {"name": "value"}: the rest of the word
+        v = f + 1
+        while v < w.end and text[v].isspace():
+            v += 1
+    elif last_space >= 0:  # a space form inside a quoted argument (a nested command): the rest of the word
+        v = last_space + 1
+    else:  # the name runs into other text (a path such as keys/id): not a secret name
+        return []
+    if auth:
+        m = SCHEME.match(text, v, w.end)
+        if m and _has_content(text, m.end(), w.end):
+            v = m.end()
+    end, kept = _value_end(w, v)
+    if v < end:
+        return [(v, end)]
+    if kept:  # "DB_PASSWORD=": an empty value inside a closed quote; the next word is another argument
+        return [(v, v)]
+    return _next_value(text, ws, j, auth)
+
+
+def _reading_masks(text: str, d: Dialect, names: list, dash_p: list) -> list:
+    ws = words(text, d)
+    starts = [w.start for w in ws]
+    masks = []
+    for ns, ne, auth in names:
+        j = bisect.bisect_right(starts, ns) - 1
+        if j >= 0 and ns < ws[j].end:
+            masks += _name_mask(text, ws, j, ne, auth)
+    for p in dash_p:  # mysql -pVALUE: the rest of the word
+        j = bisect.bisect_right(starts, p) - 1
+        if j >= 0 and p < ws[j].end:
+            end, _ = _value_end(ws[j], p + 2)
+            if p + 2 < end:
+                masks.append((p + 2, end))
+    return masks
+
+
+def _merge(masks: list) -> list:
+    """Sorted ranges; overlapping or touching ranges become one (one *** each)."""
+    merged = []
+    for a, b in sorted(masks):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+
 def redact(text: str) -> str:
-    """Hide values that follow secret-looking names (key, token, secret, passw, auth, bearer, credential) and the
-    user info and query values of URLs. A command line of another process may hold a credential."""
-    text = REDACT_URL_USER.sub(r'\g<1>***@', text)
-    text = REDACT_PASS_FLAG.sub(r'\g<1>***', text)
-    text = REDACT_MYSQL_P.sub(r'\g<1>***', text)
-    text = REDACT_URL_QUERY.sub(r'\g<1>=***', text)
-    text = REDACT_BEARER.sub('Bearer ***', text)
-    return REDACT_MARKED.sub(r'\g<1>\g<2>***', text)
+    """Hide the values of secret-looking names (key, token, secret, passw, pwd, auth, bearer, credential, --pass,
+    mysql -p) and the user info and query values of URLs. A command line of another process may hold a credential.
+    Masks are whole shell words (see DIALECTS): after `name=` or `name:` the rest of the word; after a name in space
+    form the whole next word; after a name followed by a space inside a quoted argument the rest of that argument."""
+    names = [(m.start(), m.end(), bool(AUTH_NAME.search(m.group()))) for m in NAME.finditer(text)
+             if SECRET_NAME.search(m.group()) or PASS_FLAG.fullmatch(m.group())]
+    first_mysql = MYSQL.search(text)
+    dash_p = [m.start() for m in MYSQL_P.finditer(text, first_mysql.end())] if first_mysql else []
+    masks = [(m.end(1), m.end() - 1) for m in REDACT_URL_USER.finditer(text)]
+    masks += [(m.end(1) + 1, m.end()) for m in REDACT_URL_QUERY.finditer(text)]
+    for d in DIALECTS:
+        masks += _reading_masks(text, d, names, dash_p)
+    out, pos = [], 0
+    for a, b in _merge(masks):
+        out.append(text[pos:a])
+        out.append('***')
+        pos = b
+    out.append(text[pos:])
+    return ''.join(out)
 
 
 def _flat(cmd: str) -> str:
