@@ -209,7 +209,20 @@ def test_r3_default_lock_path_is_in_the_profile_never_in_temp(monkeypatch, tmp_p
     assert fake_temp.resolve() not in path.resolve().parents
     assert Path(tempfile.gettempdir()).resolve() not in path.resolve().parents or home in Path(tempfile.gettempdir()).resolve().parents
     assert path.name == 'heavy-run.lock'
-    assert str(path).startswith(str(home)) or str(path).startswith(str(Path.home())), path
+
+
+def test_r3_default_lock_path_is_the_exact_branch_of_this_platform(monkeypatch, tmp_path):
+    """Windows: LOCALAPPDATA (else ~/AppData/Local); POSIX: XDG_STATE_HOME (else ~/.local/state). Both variables point
+    to different folders, so the other platform's branch can never pass."""
+    monkeypatch.delenv(orion_run.LOCK_ENV, raising=False)
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local-app-data'))
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'xdg-state'))
+    expected = (tmp_path / 'local-app-data' if IS_WINDOWS else tmp_path / 'xdg-state') / 'orion' / 'heavy-run.lock'
+    assert orion_run.lock_path() == expected
+    monkeypatch.delenv('LOCALAPPDATA')
+    monkeypatch.delenv('XDG_STATE_HOME')
+    fallback = Path.home() / 'AppData' / 'Local' if IS_WINDOWS else Path.home() / '.local' / 'state'
+    assert orion_run.lock_path() == fallback / 'orion' / 'heavy-run.lock'
 
 
 def test_r3_env_variable_overrides_the_path(monkeypatch, tmp_path):
@@ -324,6 +337,31 @@ def test_r6_invalid_wait_max_is_refused(started, lock_file):
         assert run_to_end(proc)[0] == 2, value
 
 
+def mutate_wait_max(tmp_path, value):
+    return subprocess.run([PYTHON, '-I', MUTATE, '--base', 'HEAD', '--wait-max', value], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=60, check=False)
+
+
+def test_r6_orion_mutate_refuses_a_negative_or_nan_wait_max(tmp_path):
+    for value in ('-1', 'nan'):
+        result = mutate_wait_max(tmp_path, value)
+        assert result.returncode == 2, (value, result)
+        assert '--wait-max must be a number of minutes, 0 or more' in result.stderr, (value, result.stderr)
+
+
+def test_r6_orion_mutate_wait_max_is_in_minutes(started, tmp_path):
+    """0.05 minutes is 3 seconds of waiting behind a held lock, not 0.05 seconds and not 3 minutes."""
+    lock = Path(os.environ[orion_run.LOCK_ENV])
+    start_run(started, lock, hold_command(tmp_path, 'a', 30), '--label', 'other-suite', env=base_env(lock))
+    wait_for(tmp_path / 'a.start')
+    began = time.monotonic()
+    result = mutate_wait_max(tmp_path, '0.05')
+    elapsed = time.monotonic() - began
+    assert result.returncode == 75, result
+    assert elapsed >= 2.5, f'WAIT-MAX NOT IN MINUTES: gave up after {elapsed:.2f} s'
+    assert elapsed < 30, elapsed
+
+
 # ------------------------------------------------------------------------------------------------ R7
 
 def make_repo(tmp_path):
@@ -436,3 +474,26 @@ def test_threat_argv_form_is_never_parsed_by_a_shell(started, lock_file):
     proc = start_run(started, lock_file, [PYTHON, '-c', 'import sys;print(sys.argv[1])', payload])
     code, out, err = run_to_end(proc)
     assert code == 0 and out.strip() == payload, (out, err)
+
+
+# ------------------------------------------------------------------------------------------------ isolation
+
+PRINT_LOCK = 'import orion_run;print(orion_run.lock_path())'
+
+
+def test_isolation_no_test_in_this_folder_can_reach_the_real_lock(request):
+    """Every collected test of this folder runs with a private lock, in-process and in the subprocesses it starts
+    (they inherit os.environ), so a CLI test never waits on another agent's real heavy run."""
+    real = orion_run.default_lock_path()
+    here = Path(__file__).resolve().parent
+    for item in request.session.items:
+        if here in Path(str(item.fspath)).resolve().parents or Path(str(item.fspath)).resolve().parent == here:
+            assert 'isolated_heavy_lock' in item.fixturenames, f'REAL HEAVY LOCK REACHABLE from {item.nodeid}'
+    inside = orion_run.lock_path()
+    assert inside != real, f'REAL HEAVY LOCK REACHABLE in-process: {inside}'
+    assert orion_run.HELD_ENV not in os.environ, 'REAL HEAVY LOCK REACHABLE: a nesting variable leaked into the tests'
+    child = subprocess.run([PYTHON, '-I', '-c', f'import sys;sys.path.insert(0,{str(HOOKS)!r});{PRINT_LOCK}'],
+                           env=dict(os.environ), capture_output=True, text=True, timeout=30, check=False)
+    assert child.returncode == 0, child
+    assert Path(child.stdout.strip()) != real, f'REAL HEAVY LOCK REACHABLE in a subprocess: {child.stdout.strip()}'
+    assert Path(child.stdout.strip()) == inside

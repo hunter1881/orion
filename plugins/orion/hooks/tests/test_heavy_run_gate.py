@@ -192,10 +192,9 @@ def test_table_is_big_enough():
 
 def test_reason_gives_the_exact_replacement_for_the_launching_segment():
     reason = reason_of('cd src && FOO=1 uv run pytest -x tests/a.py && echo done')
-    assert 'orion-run -- uv run pytest -x tests/a.py ' in reason
-    assert 'echo done' not in reason and 'cd src' not in reason
-    assert 'low priority' in reason and 'turn' in reason
-    assert reason.count('\n') == 0 and len(reason) < 320
+    assert 'Run instead: cd src && FOO=1 orion-run -- uv run pytest -x tests/a.py && echo done . ' in reason
+    assert 'low priority' in reason and 'turn' in reason and 'in the background' in reason
+    assert reason.count('\n') == 0 and len(reason) < 400
 
 
 def test_only_the_launching_segment_decides():
@@ -233,6 +232,121 @@ def test_worker_full_suite_is_denied_even_through_orion_run(tmp_path, agent, com
     project = config(tmp_path, {'heavy_tests': ['tests/slow'], 'heavy_commands': [r'render-all\b']})
     result = verdict(command, agent=agent, project=project)
     assert result == expected
+
+
+@pytest.mark.parametrize('command', [
+    'orion-run -- dotnet test -f net8.0',
+    'orion-run -- dotnet test --framework net8.0',
+    'orion-run -- pytest --cov src',
+    'orion-run -- pytest --cov-report term',
+    'orion-run -- pytest -r a',
+    'orion-run -- pytest --ignore tests/slow',
+    'orion-run -- pytest --ignore-glob tests/slow/*',
+    'orion-run -- pytest --deselect tests/a.py::t',
+    'orion-run -- pytest --some-plugin-option value',  # the class: an unknown option whose value is not a target
+    'orion-run -- python -m pytest -p xdist -o x=1 cache',
+    'orion-run -- dotnet test --logger trx Release',
+])
+def test_worker_full_suite_with_an_option_value_first_is_denied(tmp_path, command):
+    (tmp_path / 'src').mkdir()  # `--cov src`: an existing folder that is an option value is still not a target
+    result = verdict(command, agent='orion:software-engineer', project=tmp_path)
+    assert result == WORKER, 'WORKER FULL SUITE PASSED: %s' % command
+
+
+@pytest.mark.parametrize('command,expected', [
+    ('orion-run -- pytest tests/hooks', PASS),
+    ('orion-run -- pytest tests\\hooks\\test_x.py', PASS),
+    ('orion-run -- pytest test_gate.py', PASS),
+    ('orion-run -- pytest "test_gate.py::test_x"', PASS),
+    ('orion-run -- pytest unit_tests', PASS),
+    ('orion-run -- dotnet test App.Tests', PASS),
+    ('orion-run -- dotnet test App.Tests.csproj -f net8.0', PASS),
+    ('orion-run -- npx vitest run gate', PASS),  # vitest, jest and playwright: a positional is a file filter
+    ('orion-run -- jest gate', PASS),
+    ('orion-run -- pytest mysuite', PASS),  # exists in cwd
+    ('orion-run -- pytest missing', WORKER),  # neither a path nor an existing name
+    ('orion-run -- dotnet test App.sln', WORKER),
+    ('orion-run -- npx vitest run tests', WORKER),
+])
+def test_a_positional_counts_as_a_target_only_when_it_looks_like_one(tmp_path, command, expected):
+    (tmp_path / 'mysuite').mkdir()
+    assert verdict(command, agent='orion:software-engineer', project=tmp_path) == expected
+
+
+@pytest.mark.parametrize('command,expected', [
+    ('cd plugins/orion/hooks && python -m pytest tests/test_x.py',
+     'cd plugins/orion/hooks && orion-run -- python -m pytest tests/test_x.py'),
+    ('PYTHONPATH=src pytest tests/x.py', 'PYTHONPATH=src orion-run -- pytest tests/x.py'),
+    ('pytest a.py 2>&1 | tail -5 && npm test', 'orion-run -- pytest a.py 2>&1 | tail -5 && orion-run -- npm test'),
+    ('time -p pytest a.py', 'time -p orion-run -- pytest a.py'),
+])
+def test_reason_repeats_the_whole_command_with_orion_run_at_each_launch(command, expected):
+    reason = reason_of(command)
+    assert 'Run instead: %s . ' % expected in reason, 'CONTEXT DROPPED: %s' % reason
+
+
+def test_reason_for_a_huge_command_stays_short():
+    reason = reason_of('echo x && ' * 400 + 'pytest a.py')
+    assert 'too long to repeat' in reason and 'pytest a.py' in reason and len(reason) < 700
+
+
+@pytest.mark.parametrize('command,expected', [
+    ('npm run testdata:generate', PASS),
+    ('pnpm testdata', PASS),
+    ('yarn run testing-tools', PASS),
+    ('npm run test:e2e', LOCK),
+    ('pnpm test:unit', LOCK),
+    ('yarn workspace web test', LOCK),
+    ('yarn workspace web build', PASS),
+    ('yarn workspace', PASS),
+    ('xargs pytest < files.txt', LOCK),
+    ('xargs -n 1 -I {} pytest {}', LOCK),
+    ('xargs grep pytest', PASS),
+    ('npm exec -- vitest run', LOCK),
+    ('npx -- vitest run', LOCK),
+    ('time -p pytest tests', LOCK),
+    ('time -f %e pytest tests', LOCK),
+    ('time ls', PASS),
+    ('pytest tests/x.py &', LOCK),
+    ('pytest tests/x.py & ', LOCK),
+    ('git commit -m "$(cat <<\'EOF\'\nA 12" monitor\npytest note\nEOF\n)"', PASS),
+    ('git commit -m "$(cat <<EOF\nodd \' quote\nnpm test\nEOF\n)" && echo ok', PASS),
+    ('git commit -m "$(cat <<EOF\nodd " quote\nEOF\n)" && pytest a.py', LOCK),
+    ('echo "$(echo "(nested)")" && pytest', LOCK),
+    ('echo "$(unclosed pytest', PASS),
+])
+def test_round_one_launch_and_mention_edges(command, expected):
+    assert verdict(command) == expected, 'MISCLASSIFIED: %s' % command
+
+
+@pytest.mark.parametrize('command,expected', [
+    ('orion-run -- python -m pytest `\n  tests\\hooks\\test_x.py -x', PASS),
+    ('orion-run -- python -m pytest `\r\n  tests\\hooks\\test_x.py -x', PASS),
+    ('orion-run -- python -m pytest `\r  tests\\hooks\\test_x.py -x', PASS),
+    ('orion-run -- python -m pytest `\n  -x', WORKER),
+    ('orion-run -- pytest -k "a`"b" tests\\x.py', PASS),
+])
+def test_powershell_backtick_continues_a_line_for_workers(command, expected):
+    assert verdict(command, tool='PowerShell', agent='orion:software-engineer') == expected
+
+
+def test_powershell_backtick_escape_keeps_the_launch_visible():
+    assert verdict('Write-Host `"x`" ; pytest', tool='PowerShell') == LOCK
+    assert verdict('Write-Host "a`"; pytest"', tool='PowerShell') == PASS
+
+
+@pytest.mark.parametrize('newline', ['\n', '\r\n'])
+def test_backslash_line_continuation_keeps_the_target_for_workers(newline):
+    command = 'orion-run -- python -m pytest \\%s  tests/hooks/test_x.py -x' % newline
+    assert verdict(command, agent='orion:software-engineer') == PASS, 'CONTINUATION SPLIT THE SEGMENT'
+
+
+def test_heavy_commands_given_as_a_string_gets_a_note(tmp_path):
+    project = config(tmp_path, {'heavy_commands': 'make e2e'})
+    rc, out, err = call('ls', project=project)
+    assert rc == 0 and err == ''
+    note = json.loads(out)['hookSpecificOutput']['additionalContext']
+    assert 'must be a list' in note and '.claude/orion.json' in note
 
 
 def test_worker_reason_says_the_orchestrator_runs_it():
@@ -381,3 +495,17 @@ def test_hook_process_time_under_300_ms():
         subprocess.run([sys.executable, '-I', str(GATE)], input=payload, capture_output=True, text=True, timeout=30)
         best = min(best, time.perf_counter() - started)
     assert best < 0.3
+
+
+@pytest.mark.parametrize(('command', 'expected'), [
+    # Heredoc bodies are data: a runner inside one is not a launch, even when the heredoc never ends.
+    ('cat <<EOF\nnotes\npytest tests/a.py', PASS),
+    ('cat <<EOF\nline one\npytest tests/a.py\nEOF\necho ok', PASS),
+    # Skipping a quoted "$(...)" must stop at its real end, so the runner after it is still seen.
+    ('x="$(echo a\\)b)"; pytest tests/a.py', LOCK),
+    ('x="$(echo \\"q)"; pytest tests/a.py', LOCK),
+    ('msg="$(cat <<EOF\nhello "odd\nEOF\n)"; pytest tests/a.py', LOCK),
+])
+def test_heredoc_and_substitution_edges(command, expected):
+    got = verdict(command)
+    assert got == expected, command

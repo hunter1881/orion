@@ -26,6 +26,12 @@ killed session left test workers and browser drivers behind. This command is the
   orion-run or orion-mutate skips the lock only while the holder file names that pid and the lock is really held.
 
 The Job Object and nice code is shared with orion_mutate.py (spawn, kill_tree, close_job, apply_priority).
+
+Accepted risks (out of scope: they need someone acting on purpose on this machine, or are harmless hints):
+* A process that sets ORION_HEAVY_LOCK_HELD to the real holder's pid skips the lock while that holder runs.
+* The holder file keeps up to 200 characters of the command line (sanitized); anyone who can read the profile sees it.
+* A waiting orion-run whose parent shell was killed still runs its command once it gets the lock.
+* A .cmd or .bat target is started through cmd.exe by Windows itself, so cmd.exe parses its arguments.
 """
 import argparse
 import contextlib
@@ -34,7 +40,6 @@ import math
 import os
 import shutil
 import signal
-import subprocess
 import sys
 import time
 from datetime import datetime

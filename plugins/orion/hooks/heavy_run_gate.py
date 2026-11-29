@@ -9,9 +9,15 @@ What it denies (JSON with permissionDecision "deny", exit 0; the reason carries 
   G1  a test runner or a project heavy command in command position of any segment, not through orion-run. Runners:
       pytest (also `python -m pytest`, `uv run pytest`, `poetry run`, ...), `dotnet test`, vitest, jest, karma,
       `npm|pnpm|yarn test` (and `run test*`), `ng test`, `playwright test`, stryker (also `dotnet stryker`), reached
-      through npx / pnpm exec / uvx / env assignments / time / cd x && ...
-  G4  for the `software-engineer` agent: a full suite (a runner with no test path, or a path listed in `heavy_tests`),
-      even through orion-run: the orchestrator runs those.
+      through npx / pnpm exec / uvx / yarn workspace / xargs / env assignments / time / cd x && ...
+      The reason repeats the whole command with `orion-run -- ` inserted at the program word of each launching segment
+      (env assignments, `cd` and pipes stay as they were).
+  G4  for the `software-engineer` agent: a full suite (a runner with no test target, or a path listed in `heavy_tests`),
+      even through orion-run: the orchestrator runs those. A positional argument counts as a test target only when it
+      looks like one (a path separator, `.py`, `::`, a project, solution or test-file extension, a test folder or file
+      name, or an existing path relative to the hook's cwd); for vitest, jest and playwright any positional is a file
+      filter. Options known to take a value (split_task_gate.VALUED_OPTION) never make their value a target, and
+      `--ignore` / `--deselect` narrow a run without making it less than a full suite.
 It passes (G2, G3): mentions (quotes, echo, grep, cat, commit messages, comments, heredoc bodies), `--collect-only`,
 `--version`, `--help`, `pip install pytest`, `uv add pytest`, file names containing "pytest", and anything through
 `orion-run` (bare name, `orion-run.cmd`, or a path ending in /orion-run or \\orion-run).
@@ -24,7 +30,8 @@ Configuration (.claude/orion.json in CLAUDE_PROJECT_DIR or cwd):
   "heavy_tests": [fragment, ...] shared with split_task_gate; a path containing one makes a run "full" for workers
 
 Limits (documented, not hidden): the command is split into segments by a small tokenizer (quotes, && || ; | & newline,
-parentheses, backticks, comments, heredocs). A launch nested in `bash -c "..."`, `pwsh -Command "..."`, `eval`, a
+parentheses, backticks, comments, heredocs, "$(...)" substitutions; for PowerShell the backtick is an escape and a
+backtick at the end of a line continues it). A launch nested in `bash -c "..."`, `pwsh -Command "..."`, `eval`, a
 variable program or an alias is NOT seen. The aim is to stop an agent's mistake, not a person working around it.
 
 Fail open: malformed input, an unreadable config or any internal error exits 0 with no output, like the other gates.
@@ -35,6 +42,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import AbstractSet
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # the launcher runs with -I: sibling modules are not on the path
 import split_task_gate  # noqa: E402  (config location, heavy_tests and the full-suite test are shared with it)
@@ -47,8 +55,19 @@ SAFE_FLAGS = {'--collect-only', '--co', '--version', '--help', '-h', '--list-tes
 ENV_ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 PYTHON = re.compile(r'^(?:python|pythonw|py|pypy)\d*(?:\.\d+)*$')
 DURATION = re.compile(r'^\d+(?:\.\d+)?[smhd]?$')
-FLOW = {'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'nohup', 'exec', 'command', 'call',
-        'builtin', '&'}
+FLOW = {'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'nohup', 'exec', 'command', 'call', 'builtin',
+        '&'}
+TIME_OPTIONS = {'-f', '--format', '-o', '--output'}
+XARGS_OPTIONS = {'-I', '-n', '-P', '-L', '-d', '-E', '-s', '-a', '--delimiter', '--max-args', '--max-procs', '--arg-file',
+                 '--max-lines', '--max-chars', '--eof', '--replace'}
+HEREDOC = re.compile(r'<<-?[ \t]*([\'"]?)([^\s\'"<>|&;()]+)\1')
+# G4: what a positional argument must look like to count as a test target (anything else is an option value or a name)
+TARGET_SUFFIXES = ('.py', '.csproj', '.fsproj', '.vbproj', '.sln', '.slnx', '.slnf', '.dll', '.ts', '.tsx', '.js', '.jsx',
+                   '.mjs', '.cjs', '.mts', '.cts')
+TARGET_NAMES = {'.', '..', '...', 'test', 'tests', '__tests__', 'spec', 'specs', 'e2e'}
+TARGET_NAME = re.compile(r'^test_|_tests?$|[.-]tests?$', re.I)
+PATTERN_RUNNERS = {'vitest', 'jest', 'playwright test'}  # their positionals are file filters
+REPLACEMENT_MAX = 2000
 RUNNERS = {'pytest', 'py.test', 'vitest', 'jest', 'karma', 'stryker', 'dotnet-stryker'}
 RUN_SUBCOMMANDS = {'vitest': {'run', 'watch'}, 'karma': {'start'}, 'stryker': {'run'}, 'dotnet-stryker': {'run'}}
 MODULE_RUNNERS = {'pytest'}
@@ -74,9 +93,64 @@ class Token:
         self.text, self.start, self.end, self.quoted = text, start, end, quoted
 
 
-def split_segments(cmd: str) -> list:
+def skip_heredoc_bodies(cmd: str, i: int, heredocs: list) -> int:
+    """Index after the bodies of the pending heredocs (consumed from `heredocs`), starting at line start `i`."""
+    n = len(cmd)
+    while heredocs:
+        delimiter = heredocs.pop(0)
+        while i < n:
+            eol = cmd.find('\n', i)
+            eol = n if eol < 0 else eol
+            line = cmd[i:eol].strip()
+            i = min(eol + 1, n)
+            if line == delimiter:
+                break
+    return i
+
+
+def skip_substitution(cmd: str, i: int) -> int:
+    """Index after the `)` that closes a `$(` whose body starts at `i`. Quotes, nested parentheses and heredoc bodies
+    (which may hold any quote) are skipped; len(cmd) when it is never closed."""
+    depth, heredocs, n = 1, [], len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c in '\'"':
+            i += 1
+            while i < n and cmd[i] != c:
+                if c == '"' and cmd[i] == '\\':
+                    i += 2
+                elif c == '"' and cmd.startswith('$(', i):
+                    i = skip_substitution(cmd, i + 2)
+                else:
+                    i += 1
+            i += 1
+            continue
+        m = HEREDOC.match(cmd, i) if c == '<' and not cmd.startswith('<<<', i) else None
+        if m:
+            heredocs.append(m.group(2))
+            i = m.end()
+            continue
+        if c == '\n' and heredocs:
+            i = skip_heredoc_bodies(cmd, i + 1, heredocs)
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def split_segments(cmd: str, powershell: bool = False) -> list:
     """Split a shell command into segments (lists of Token). Quotes make one token and hide separators; backslash is literal
-    (Windows paths) except before a newline or an escaped quote inside double quotes."""
+    (Windows paths) except before a newline or an escaped quote inside double quotes. A `$(...)` inside double quotes is
+    skipped whole (its heredoc bodies may hold any quote). With `powershell`, a backtick escapes the next character and a
+    backtick at the end of a line continues it, instead of starting a bash command substitution."""
     segments, tokens = [], []
     buf, tok_start, quoted = [], None, False
     heredocs = []  # delimiters waiting for the next newline
@@ -102,7 +176,12 @@ def split_segments(cmd: str) -> list:
             quoted = True
             j = i + 1
             while j < n and cmd[j] != c:
-                if c == '"' and cmd[j] == '\\' and j + 1 < n and cmd[j + 1] in '"\\':
+                if c == '"' and cmd.startswith('$(', j):
+                    end = skip_substitution(cmd, j + 2)
+                    buf.append(cmd[j:end])
+                    j = end
+                    continue
+                if c == '"' and j + 1 < n and ((cmd[j] == '\\' and cmd[j + 1] in '"\\') or (powershell and cmd[j] == '`')):
                     j += 1
                 buf.append(cmd[j])
                 j += 1
@@ -110,6 +189,15 @@ def split_segments(cmd: str) -> list:
             continue
         if c == '\\' and i + 1 < n and cmd[i + 1] in '\r\n':  # line continuation
             i += 2 if cmd[i + 1] == '\n' or cmd[i + 2:i + 3] != '\n' else 3
+            continue
+        if c == '`' and powershell and i + 1 < n:  # PowerShell escape; a backtick before a newline continues the line
+            if cmd[i + 1] in '\r\n':
+                i += 2 if cmd[i + 1] == '\n' or cmd[i + 2:i + 3] != '\n' else 3
+                continue
+            if tok_start is None:
+                tok_start = i
+            buf.append(cmd[i + 1])
+            i += 2
             continue
         if c == '#' and tok_start is None:  # comment to end of line
             while i < n and cmd[i] != '\n':
@@ -120,7 +208,7 @@ def split_segments(cmd: str) -> list:
             i += 1
             continue
         if c == '<' and cmd[i:i + 2] == '<<' and cmd[i:i + 3] != '<<<':
-            m = re.compile(r'<<-?[ \t]*([\'"]?)([^\s\'"<>|&;()]+)\1').match(cmd, i)
+            m = HEREDOC.match(cmd, i)
             if m:
                 end_token(i)
                 heredocs.append(m.group(2))
@@ -129,16 +217,7 @@ def split_segments(cmd: str) -> list:
         if c == '\n':
             end_token(i)
             end_segment()
-            i += 1
-            while heredocs:  # skip the body of each pending heredoc
-                delimiter = heredocs.pop(0)
-                while i < n:
-                    eol = cmd.find('\n', i)
-                    eol = n if eol < 0 else eol
-                    line = cmd[i:eol].strip()
-                    i = min(eol + 1, n)
-                    if line == delimiter:
-                        break
+            i = skip_heredoc_bodies(cmd, i + 1, heredocs)
             continue
         if c in ';|`()':
             end_token(i)
@@ -195,7 +274,7 @@ def base_name(word: str) -> str:
     return name
 
 
-def skip_options(words: list, i: int, valued=frozenset()) -> int:
+def skip_options(words: list, i: int, valued: AbstractSet[str] = frozenset()) -> int:
     """Index of the first word at or after i that is not an option (a valued option takes the next word)."""
     while i < len(words) and words[i].startswith('-') and words[i] != '--':
         i += 2 if words[i] in valued else 1
@@ -216,6 +295,10 @@ def command_position(words: list) -> int:
         elif lw == 'timeout':
             i = skip_options(words, i + 1, {'-s', '-k', '--signal', '--kill-after'})
             i += 1 if i < len(words) and DURATION.match(words[i]) else 0
+        elif lw == 'time':
+            i = skip_options(words, i + 1, TIME_OPTIONS)
+        elif lw == 'xargs':
+            i = skip_options(words, i + 1, XARGS_OPTIONS)
         elif lw == 'nice':
             i = skip_options(words, i + 1, {'-n'})
         elif lw == 'start-process':
@@ -276,6 +359,7 @@ def resolve(words: list):
         return None
     if prog in EXEC_WRAPPERS:
         i = skip_options(rest, 0, {'-p', '--package', '-c', '--call', '--with', '--from'})
+        i += 1 if rest[i:i + 1] == ['--'] else 0
         return resolve(rest[i:]) if i < len(rest) else None
     if prog in PACKAGE_MANAGERS:
         return package_manager(prog, rest)
@@ -299,6 +383,11 @@ def runner(name: str, args: list, subcommands=None):
     return Launch(name, args)
 
 
+def is_test_script(word: str) -> bool:
+    """`test` or a `test:<name>` script (`testdata:generate` is not a test run)."""
+    return word == 'test' or word.startswith('test:')
+
+
 def package_manager(prog: str, rest: list):
     i = skip_options(rest, 0, VALUED_WRAPPER_OPTIONS)
     if i >= len(rest):
@@ -306,12 +395,15 @@ def package_manager(prog: str, rest: list):
     word, tail = rest[i], rest[i + 1:]
     if word in ('exec', 'dlx', 'x') and prog != 'bun':
         j = skip_options(tail, 0, VALUED_WRAPPER_OPTIONS)
+        j += 1 if tail[j:j + 1] == ['--'] else 0
         return resolve(tail[j:]) if j < len(tail) else None
-    if word in ('test', 't', 'tst') or (prog in ('pnpm', 'yarn') and word.startswith('test')):
+    if word == 'workspace' and prog == 'yarn':  # yarn workspace <name> <command>
+        return package_manager(prog, tail[1:]) if len(tail) > 1 else None
+    if word in ('test', 't', 'tst') or (prog in ('pnpm', 'yarn') and is_test_script(word)):
         return runner(prog + ' ' + word, tail)
     if word in ('run', 'run-script') and tail:
         j = skip_options(tail, 0, VALUED_WRAPPER_OPTIONS)
-        if j < len(tail) and tail[j].startswith('test'):
+        if j < len(tail) and is_test_script(tail[j]):
             return runner('%s run %s' % (prog, tail[j]), tail[j + 1:])
     return None
 
@@ -320,6 +412,9 @@ def compile_patterns(config: dict):
     """(compiled heavy_commands, notes for the entries that are not valid regexes)."""
     value = config.get('heavy_commands')
     patterns, notes = [], []
+    if value is not None and not isinstance(value, list):
+        notes.append('heavy_run_gate: heavy_commands was ignored: it must be a list of regex strings, not a %s. Fix it in '
+                     '.claude/orion.json, for example "heavy_commands": ["make\\\\s+e2e"].' % type(value).__name__)
     for k, item in enumerate(value if isinstance(value, list) else []):
         try:
             if not isinstance(item, str) or not item:
@@ -339,13 +434,34 @@ def load_config(project_dir: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def is_full_suite(launch: Launch, fragments: list) -> bool:
-    """A run with no test path, an argument that is `.` or a top-level tests folder, or a path listed in heavy_tests."""
+def looks_like_target(word: str, cwd) -> bool:
+    """True when a positional argument looks like a test target rather than an option value or a name."""
+    lower = word.lower()
+    if '/' in word or '::' in word or lower in TARGET_NAMES or lower.endswith(TARGET_SUFFIXES) or TARGET_NAME.search(word):
+        return True
+    if cwd is None:
+        return False
+    try:
+        return (cwd / word).exists()
+    except (OSError, ValueError):
+        return False
+
+
+def is_full_suite(launch: Launch, fragments: list, cwd=None) -> bool:
+    """A run with no test target (see looks_like_target), with only `.`, a top-level tests folder or a solution as targets,
+    or with a path listed in heavy_tests. A filter option (-k, --filter, --lf ...) makes it a narrow run."""
     for arg in launch.args:
         normal = arg.replace('\\', '/').lower()
         if any(f.replace('\\', '/').lower() in normal for f in fragments):
             return True
-    return split_task_gate.suite_command_hit(re.match(r'(?P<args>.*)', ' '.join(launch.args), re.S))
+    text = ' '.join(launch.args)
+    if split_task_gate.FILTER_OPTION.search(text):
+        return False
+    words = [w.strip('\'"`').replace('\\', '/') for w in split_task_gate.VALUED_OPTION.sub(' ', text).split()]
+    positional = [w for w in words if w and w != '--' and not w.startswith('-')]
+    if launch.name not in PATTERN_RUNNERS:
+        positional = [w for w in positional if looks_like_target(w, cwd)]
+    return all(w.lower() in split_task_gate.FULL_TARGETS or w.lower().endswith('.sln') for w in positional)
 
 
 def evaluate(words: list, patterns: list):
@@ -359,10 +475,23 @@ def evaluate(words: list, patterns: list):
     return None, False
 
 
-def inspect(command: str, patterns: list, fragments: list, worker: bool):
-    """(kind, replacement text) for the first offending segment, else (None, None). Kind 'lock': a launch outside
-    orion-run. Kind 'worker': a software-engineer asked for a full suite or a heavy command (even through orion-run)."""
-    for tokens in split_segments(command):
+def replacement(command: str, starts: list) -> str:
+    """The whole command with `orion-run -- ` inserted at each program-word offset in `starts`."""
+    out = command
+    for start in sorted(set(starts), reverse=True):
+        out = out[:start] + ORION_RUN + ' -- ' + out[start:]
+    if len(out) <= REPLACEMENT_MAX:
+        return out
+    return ('(the command is too long to repeat: put "orion-run -- " before the program word of each test launch, for '
+            'example: %s)' % ' '.join(command[starts[0]:].split())[:SEGMENT_TEXT_MAX])
+
+
+def inspect(command: str, patterns: list, fragments: list, worker: bool, cwd=None, powershell: bool = False):
+    """(kind, text) for the command, else (None, None). Kind 'worker': a software-engineer asked for a full suite or a
+    heavy command (even through orion-run); text is that segment. Kind 'lock': launches outside orion-run; text is the
+    whole command with `orion-run -- ` inserted at the program word of each of them."""
+    starts = []
+    for tokens in split_segments(command, powershell):
         tokens = drop_redirections(tokens)
         words = [t.text for t in tokens]
         i = command_position(words)
@@ -372,19 +501,19 @@ def inspect(command: str, patterns: list, fragments: list, worker: bool):
         text = ' '.join(command[tokens[i].start:tokens[-1].end].split())[:SEGMENT_TEXT_MAX]
         if launch is not None and launch.through:  # compliant, except a worker's full suite
             launch, heavy = evaluate(launch.inner_words, patterns) if launch.inner_words else (None, False)
-            if worker and (heavy or (launch is not None and is_full_suite(launch, fragments))):
+            if worker and (heavy or (launch is not None and is_full_suite(launch, fragments, cwd))):
                 return 'worker', text
             continue
         if launch is None and not heavy:
             continue
-        if worker and (heavy or is_full_suite(launch, fragments)):
+        if worker and (heavy or is_full_suite(launch, fragments, cwd)):
             return 'worker', text
-        return 'lock', text
-    return None, None
+        starts.append(tokens[i].start)
+    return ('lock', replacement(command, starts)) if starts else (None, None)
 
 
-REASON_LOCK = ('heavy_run_gate: this starts a heavy run outside the machine lock. Run instead: orion-run -- %s . It waits '
-               'its turn (one heavy run at a time) and runs at low priority.')
+REASON_LOCK = ('heavy_run_gate: this starts a heavy run outside the machine lock. Run instead: %s . It waits its turn (one '
+               'heavy run at a time) and runs at low priority. Run long test commands in the background.')
 REASON_WORKER = ('heavy_run_gate: a full test suite or heavy run (%s) belongs to the orchestrator, not to a software-engineer. '
                  'Run only your new tests and the touched area, for example: orion-run -- pytest <test file> -x ; report '
                  'the command and its duration.')
@@ -412,7 +541,8 @@ def main() -> int:
         patterns, notes = compile_patterns(config)
         fragments = split_task_gate.heavy_tests(project_dir)
         worker = str(payload.get('agent_type') or '').split(':')[-1] == WORKER
-        kind, text = inspect(command, patterns, fragments, worker)
+        cwd_path = Path(cwd) if isinstance(cwd, str) and cwd and Path(cwd).is_absolute() else None
+        kind, text = inspect(command, patterns, fragments, worker, cwd_path, payload.get('tool_name') == 'PowerShell')
         if kind == 'lock':
             deny(REASON_LOCK % text)
         elif kind == 'worker':
