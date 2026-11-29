@@ -281,7 +281,7 @@ def test_every_hook_has_a_timeout_and_goes_through_the_launcher_by_name():
 def test_pretooluse_hooks_never_block_when_they_fail():
     """Without Git Bash a failing PreToolUse hook blocks the tool call unless onFailure is continue (hooks docs)."""
     entries = [h for e in hooks_json()['PreToolUse'] for h in e['hooks']]
-    assert len(entries) == 3  # split_task_gate, research_source_gate, reviewer_write_gate
+    assert len(entries) == 4  # split_task_gate, research_source_gate, heavy_run_gate, reviewer_write_gate
     assert all(h.get('onFailure') == 'continue' for h in entries), 'PreToolUse hook without onFailure continue'
 
 

@@ -150,7 +150,8 @@ SUITE_COMMAND = re.compile(r'\b(?P<cmd>pytest|dotnet\s+test|vitest(?:\s+run)?|je
 FILTER_OPTION = re.compile(r'(?:^|\s)(?:-k|-m|-t|--filter|--lf|--last-failed|--testNamePattern|--grep|--changed)\b', re.I)
 VALUED_OPTION = re.compile(r'(?:^|\s)(?:-n|-p|-c|-W|-o|--maxfail|--rootdir|--durations|--tb|--timeout|--junitxml|'
                            r'--junit-xml|--import-mode|--basetemp|--log-level|--configuration|--framework|--logger|'
-                           r'--settings|--results-directory|--reporter|--config)\s+\S+', re.I)
+                           r'--settings|--results-directory|--reporter|--config|-f|-r|--cov|--cov-report|--ignore|'
+                           r'--ignore-glob|--deselect)\s+\S+', re.I)  # --ignore/--deselect narrow a run, still a full suite
 FULL_TARGETS = {'.', './', 'tests', 'test', 'tests/', 'test/', './tests', './test', './tests/', './test/', '...', './...'}
 MUTANT = r'mutants?|mutations?'
 BY_HAND = r'by\s+hand|manual\w*|hand[- ]?(?:made|mak\w*|writ\w*|craft\w*|roll\w*)'

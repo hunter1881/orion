@@ -1,0 +1,8 @@
+#!/bin/sh
+# orion-run: run one heavy command at a time on this machine, at low priority, with its process tree cleaned up. Implementation: hooks/orion_run.py.
+# Prefers `python` (on Windows `python3` may be the Microsoft Store stub), else `python3`.
+here=$(dirname "$0")
+if command -v python >/dev/null 2>&1; then
+  exec python -I "$here/../hooks/orion_run.py" "$@"
+fi
+exec python3 -I "$here/../hooks/orion_run.py" "$@"

@@ -17,6 +17,9 @@ share a file. Use --jobs 1 when the tests share state outside the copy (a fixed 
 mutant timeout comes from one unloaded baseline run, so after the parallel phase each mutant that timed out is run
 again alone and only that run counts (the number re-checked is printed).
 
+Lock: the command line takes the machine-wide heavy-run lock of orion-run (orion_run.py) for the whole run and waits
+for it up to --wait-max minutes (default 60, exit 75 after that); main() takes none, so tests can call it.
+
 Priority: test runs start at low CPU priority by default (--priority normal, or `mutate_priority` in
 .claude/orion.json; the flag wins), so the machine stays usable. Windows: BELOW_NORMAL in the creation flags and as a
 Job Object limit (it covers grandchildren, and a member cannot raise it). POSIX: the orchestrator lowers its own nice
@@ -75,6 +78,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script folder; this one is the plugin's own
 import orion_mutate_stryker as stryker  # noqa: E402
+import orion_run as heavy_run  # noqa: E402
 
 DEFAULT_PER_LINE = 2
 DEFAULT_MAX_MUTANTS = 30
@@ -90,6 +94,7 @@ DEFAULT_PRIORITY = 'low'
 POSIX_NICE_INCREMENT = 10
 LOW_PRIORITY = DEFAULT_PRIORITY == 'low'  # set once per run by apply_priority(); read by spawn and run_command
 _niced = None  # None: not tried yet; True: nice lowered; False: it failed
+NOTE_PREFIX = 'orion-mutate'  # orion_run sets its own name when it reuses this module's process code
 _noted = set()
 _note_lock = threading.Lock()
 # Operators in priority order.
@@ -635,7 +640,7 @@ def note_once(message):
         if message in _noted:
             return
         _noted.add(message)
-    print(f'orion-mutate: {message}')
+    print(f'{NOTE_PREFIX}: {message}')
 
 
 def _set_job_limits(job, low):
@@ -860,6 +865,9 @@ def parse_args(argv):
                         help='C# and JavaScript/TypeScript only: seconds one Stryker run may take before it is killed '
                         f'with its process tree (default {stryker.DEFAULT_ENGINE_TIMEOUT_S})')
     parser.add_argument('--paths', nargs='+', default=None, help='only files matching these globs')
+    parser.add_argument('--wait-max', type=float, default=heavy_run.DEFAULT_WAIT_MAX_MIN, metavar='MINUTES',
+                        help='minutes to wait for the machine-wide heavy-run lock (default '
+                        f'{heavy_run.DEFAULT_WAIT_MAX_MIN:g}; 0 = do not wait); exit 75 when it is not free in time')
     return parser.parse_args(argv)
 
 
@@ -1328,5 +1336,26 @@ def finish(args, mutants, started, notes):
     return 0
 
 
+def main_locked(argv=None):
+    """The command line entry: hold the machine-wide heavy-run lock (shared with orion-run) for the whole run, so a
+    mutation run never overlaps another heavy run. main() itself takes no lock, so tests can call it freely."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(argv)  # a bad command line exits here, before any waiting
+    if not args.wait_max >= 0:
+        print('orion-mutate: --wait-max must be a number of minutes, 0 or more.', file=sys.stderr)
+        return 2
+    label = 'orion-mutate'
+    try:
+        with heavy_run.heavy_lock(label, heavy_run.sanitize(' '.join([label, *argv])), args.wait_max * 60,
+                                   tool='orion-mutate'):
+            return main(argv)
+    except heavy_run.LockTimeout as error:
+        print(error, file=sys.stderr)
+        return heavy_run.EXIT_BUSY
+    except heavy_run.LockError as error:
+        print(f'orion-mutate: {error}', file=sys.stderr)
+        return 2
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main_locked())
