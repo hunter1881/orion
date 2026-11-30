@@ -1,0 +1,384 @@
+"""orion-run in heavy_run_mode `slots`: the wiring (CLI flags, mode switch, exit codes through the real CLI, holder hint,
+nesting, xdist environment and telemetry). Real processes, short children. The lock, admission and weight logic have
+their own test files (test_run_locks, test_run_admission, test_run_slots)."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+HOOKS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HOOKS))
+import orion_run  # noqa: E402
+import run_locks  # noqa: E402
+
+# A venv's python.exe on Windows is a launcher that starts the real interpreter as a child: killing it would not
+# kill orion-run, so the processes under test use the base interpreter.
+PYTHON = getattr(sys, '_base_executable', sys.executable)
+RUN = str(HOOKS / 'orion_run.py')
+IS_WINDOWS = os.name == 'nt'
+BUDGET = min(4, os.cpu_count() or 1)
+
+SLEEP = 'import time;time.sleep({seconds})'
+# child: write "<name> <pid>" files so the test can see who runs; then sleep
+HOLD = ('import sys,time,os\nopen(sys.argv[1],"w").write(str(os.getpid()))\ntime.sleep(float(sys.argv[2]))')
+PRINT_ENV = 'import os;print("HELD=" + os.environ.get("ORION_HEAVY_LOCK_HELD", ""))'
+# stands in for pytest: `python -m pytest ...` run in a folder holding this file imports it and prints the xdist variable
+FAKE_PYTEST = 'import os\nprint("XDIST=" + os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS", "unset"))\n'
+# parent command that starts a nested orion-run (argv: orion_run.py path, "slots" or "serial", an empty home folder)
+NESTED = '''
+import os, subprocess, sys
+env = dict(os.environ)
+if sys.argv[2] == "serial":
+    env["ORION_RUN_HOME"] = sys.argv[3]
+r = subprocess.run([sys.executable, "-I", sys.argv[1], "--wait-max", "0", "--", sys.executable, "-c", "print(1+1)"],
+                   env=env, capture_output=True, text=True, timeout=30)
+print("rc=%d" % r.returncode)
+print("nested-out=" + r.stdout.strip())
+print(r.stderr.strip())
+'''
+
+
+@pytest.fixture
+def started():
+    procs = []
+    yield procs
+    for proc in procs:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+
+
+@pytest.fixture
+def home(isolated_run_home):
+    """The private orion-run home, with slots mode switched on in its user config."""
+    write_user_config(isolated_run_home, {'heavy_run_mode': 'slots', 'cpu_slots': BUDGET})
+    return isolated_run_home
+
+
+def write_user_config(home_dir, data):
+    target = Path(home_dir) / '.claude' / 'orion.json'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(data if isinstance(data, str) else json.dumps(data), encoding='utf-8')
+
+
+def telemetry_rows(home_dir):
+    path = Path(home_dir) / '.claude' / 'state' / 'orion-run.jsonl'
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
+
+
+def start(started, command, *options, env=None):
+    argv = [PYTHON, '-I', RUN, '--poll', '0.1', *options, '--', *command]
+    kwargs = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS else {}
+    proc = subprocess.Popen(argv, env=env or dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            **kwargs)
+    started.append(proc)
+    return proc
+
+
+def finish(proc, timeout=30):
+    out, err = proc.communicate(timeout=timeout)
+    return proc.returncode, out, err
+
+
+def run_cli(*options, command=(PYTHON, '-c', 'pass'), env=None, cwd=None, timeout=30):
+    argv = [PYTHON, '-I', RUN, '--poll', '0.1', *options, '--', *command]
+    result = subprocess.run(argv, env=env or dict(os.environ), capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    return result.returncode, result.stdout, result.stderr
+
+
+def wait_for(path, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            text = Path(path).read_text(encoding='utf-8')
+        except OSError:
+            text = ''
+        if text:
+            return text
+        time.sleep(0.03)
+    raise AssertionError(f'{path} was not written within {timeout} s')
+
+
+def hold_command(tmp_path, name, seconds):
+    script = tmp_path / 'hold.py'
+    script.write_text(HOLD, encoding='utf-8')
+    return [PYTHON, str(script), str(tmp_path / f'{name}.pid'), str(seconds)]
+
+
+def holder_file():
+    return orion_run.holder_path(orion_run.lock_path())
+
+
+# ------------------------------------------------------------------------------------------------ AC-10: exit 75 and flags
+
+def test_slots_timeout_exits_75_through_the_real_cli(home, started, tmp_path):
+    first = start(started, hold_command(tmp_path, 'a', 6), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    code, _out, err = run_cli('--wait-max', '0', '--cpu', '1')
+    assert code == 75, err
+    assert 'gave up' in err and 'Fix:' in err
+    first.kill()
+
+
+def test_a_shared_run_does_not_wait_for_another_shared_run(home, started, tmp_path):
+    first = start(started, hold_command(tmp_path, 'a', 6), '--cpu', '1')
+    wait_for(tmp_path / 'a.pid')
+    code, out, err = run_cli('--wait-max', '0', '--cpu', '1', command=[PYTHON, '-c', 'print("second-ran")'])
+    assert code == 0 and 'second-ran' in out, err
+    first.kill()
+
+
+@pytest.mark.parametrize('flags, fragment', [(['--cpu', '0'], '--cpu must be a whole number'),
+                                             (['--cpu', 'x'], '--cpu must be a whole number'),
+                                             (['--cpu', '2.5'], '--cpu must be a whole number'),
+                                             (['--ram', '-1'], '--ram must be a number'),
+                                             (['--ram', 'nan'], '--ram must be a number'),
+                                             (['--ram', 'lots'], '--ram must be a number')])
+def test_invalid_flag_values_exit_2_with_the_reason(home, flags, fragment):
+    code, _out, err = run_cli(*flags)
+    assert code == 2 and fragment in err
+
+
+def test_flags_in_serial_mode_are_ignored_with_one_note(isolated_run_home):
+    code, out, err = run_cli('--cpu', '3', '--exclusive', command=[PYTHON, '-c', 'print("ran")'])
+    assert code == 0 and 'ran' in out
+    assert err.count('only apply in heavy_run_mode "slots"') == 1 and '--cpu and --exclusive' in err
+
+
+def test_usage_and_help_name_the_new_flags(isolated_run_home):
+    result = subprocess.run([PYTHON, '-I', RUN, '--help'], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0
+    for flag in ('--cpu N', '--ram GB', '--exclusive'):
+        assert flag in result.stdout
+    code, _out, err = run_cli(command=[])  # no command after `--`
+    assert code == 2 and '--cpu N' in err
+
+
+def test_settings_notes_are_printed_once(isolated_run_home):
+    write_user_config(isolated_run_home, {'heavy_run_mode': 'turbo', 'cpu_slots': -3})
+    code, _out, err = run_cli()
+    assert code == 0
+    assert err.count('heavy_run_mode in') == 1 and err.count('cpu_slots in') == 1, err
+
+
+def test_garbage_user_config_never_crashes(isolated_run_home):
+    write_user_config(isolated_run_home, '{not json')
+    code, _out, err = run_cli()
+    assert code == 0 and 'is not valid JSON' in err
+
+
+def test_project_config_cannot_switch_slots_on(isolated_run_home, tmp_path):
+    project = tmp_path / 'project'
+    (project / '.claude').mkdir(parents=True)
+    (project / '.claude' / 'orion.json').write_text('{"heavy_run_mode": "slots"}', encoding='utf-8')
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(project))
+    code, _out, _err = run_cli(env=env)
+    assert code == 0
+    assert telemetry_rows(isolated_run_home)[0]['mode'] == 'serial'
+
+
+# ------------------------------------------------------------------------------------------------ holder hint
+
+def test_exclusive_run_writes_the_holder_hint_and_removes_it(home, started, tmp_path):
+    proc = start(started, hold_command(tmp_path, 'a', 3), '--exclusive', '--label', 'big-run')
+    wait_for(tmp_path / 'a.pid')
+    info = json.loads(wait_for(holder_file()))
+    assert info['label'] == 'big-run' and str(info['pid']).isdigit()
+    assert finish(proc)[0] == 0
+    assert not holder_file().exists()
+
+
+def test_shared_run_does_not_write_the_holder_hint(home, started, tmp_path):
+    proc = start(started, hold_command(tmp_path, 'a', 2), '--cpu', '1')
+    wait_for(tmp_path / 'a.pid')
+    assert not holder_file().exists()
+    assert finish(proc)[0] == 0
+
+
+def test_older_version_waiter_names_the_exclusive_slots_holder(home, started, tmp_path):
+    """An older orion-run only knows the legacy lock and the holder file: it must be able to name who holds it."""
+    start(started, hold_command(tmp_path, 'a', 6), '--exclusive', '--label', 'slots-big')
+    wait_for(tmp_path / 'a.pid')
+    serial_home = tmp_path / 'serial-home'
+    serial_home.mkdir()
+    code, _out, err = run_cli('--wait-max', '0', env=dict(os.environ, ORION_RUN_HOME=str(serial_home)))
+    assert code == 75 and "label 'slots-big'" in err
+
+
+# ------------------------------------------------------------------------------------------------ nesting
+
+def nested_parent(tmp_path, nested_mode):
+    script = tmp_path / 'nested.py'
+    script.write_text(NESTED, encoding='utf-8')
+    empty = tmp_path / 'empty-home'
+    empty.mkdir(exist_ok=True)
+    return [PYTHON, str(script), RUN, nested_mode, str(empty)]
+
+
+@pytest.mark.parametrize('parent_flags', [['--exclusive'], ['--cpu', '1']], ids=['exclusive-parent', 'shared-parent'])
+@pytest.mark.parametrize('nested_mode', ['slots', 'serial'])
+def test_a_command_started_by_a_slots_run_does_not_wait_for_its_parent(home, tmp_path, parent_flags, nested_mode):
+    command = nested_parent(tmp_path, nested_mode)
+    code, out, err = run_cli('--wait-max', '0', *parent_flags, command=command)
+    assert code == 0, err
+    assert 'rc=0' in out and 'nested-out=2' in out, out
+
+
+def test_held_env_names_the_orion_run_process_in_slots_mode(home, tmp_path):
+    code, out, _err = run_cli('--cpu', '1', command=[PYTHON, '-c', PRINT_ENV])
+    assert code == 0 and out.strip().startswith('HELD=') and out.strip()[5:].isdigit()
+
+
+def test_marker_exists_and_is_locked_only_while_a_shared_run_lives(home, started, tmp_path):
+    proc = start(started, hold_command(tmp_path, 'a', 3), '--cpu', '1')
+    child_pid = wait_for(tmp_path / 'a.pid')
+    markers = list(run_locks.slots_dir().glob('held-*.lock'))
+    assert len(markers) == 1
+    pid = markers[0].name[len('held-'):-len('.lock')]
+    assert orion_run._marker_locked(orion_run.lock_path(), pid)
+    assert pid != child_pid
+    assert finish(proc)[0] == 0
+    assert not list(run_locks.slots_dir().glob('held-*.lock'))
+    assert not orion_run._marker_locked(orion_run.lock_path(), pid)
+
+
+@pytest.mark.parametrize('spoof', ['999999', '../held-1', '12 ', 'x' * 30, '١٢٣'])
+def test_spoofed_pid_without_a_locked_marker_does_not_skip(home, started, tmp_path, spoof):
+    start(started, hold_command(tmp_path, 'a', 8), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    code, _out, err = run_cli('--wait-max', '0', '--cpu', '1', env=dict(os.environ, **{orion_run.HELD_ENV: spoof}))
+    assert code == 75, err
+
+
+def test_spoofed_pid_with_an_unlocked_marker_file_does_not_skip(home, started, tmp_path):
+    start(started, hold_command(tmp_path, 'a', 8), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    (run_locks.slots_dir() / 'held-424242.lock').write_bytes(b'')  # a stale file: nobody holds it
+    for options in (['--cpu', '1'], []):
+        env = dict(os.environ, **{orion_run.HELD_ENV: '424242'})
+        if not options:  # serial mode too (the wait-max 0 run asks the legacy lock only)
+            env['ORION_RUN_HOME'] = str(tmp_path)
+        code, _out, err = run_cli('--wait-max', '0', *options, env=env)
+        assert code == 75, err
+
+
+def test_spoofed_pid_naming_a_stale_holder_file_does_not_skip_in_slots_mode(home):
+    """The holder file names the claimed pid but the lock is free: not a live holder, so no skip is granted by the file."""
+    holder_file().write_text(json.dumps({'pid': 777, 'label': 'x', 'started': 'x', 'command': 'x'}), encoding='utf-8')
+    os.environ[orion_run.HELD_ENV] = '777'
+    try:
+        assert not orion_run._nested_in_slots_mode(orion_run.lock_path())
+    finally:
+        del os.environ[orion_run.HELD_ENV]
+
+
+def test_killed_slots_run_leaves_nothing_that_counts(home, started, tmp_path):
+    proc = start(started, hold_command(tmp_path, 'a', 30), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    proc.kill()
+    proc.wait(timeout=10)
+    code, out, err = run_cli('--wait-max', '0.05', '--exclusive', command=[PYTHON, '-c', 'print("after-kill")'])
+    assert code == 0 and 'after-kill' in out, err
+
+
+# ------------------------------------------------------------------------------------------------ AC-7 xdist
+
+def fake_pytest_dir(tmp_path):
+    folder = tmp_path / 'fakepytest'
+    folder.mkdir(exist_ok=True)
+    (folder / 'pytest.py').write_text(FAKE_PYTEST, encoding='utf-8')
+    return folder
+
+
+def test_ac7_xdist_auto_gets_the_granted_cpu_count(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    write_user_config(home, {'heavy_run_mode': 'slots', 'cpu_slots': BUDGET})
+    code, out, err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder)
+    granted = max(1, BUDGET // 2)
+    assert code == 0 and f'XDIST={granted}' in out, (out, err)
+    assert telemetry_rows(home)[0]['cpu'] == granted
+
+
+def test_ac7_an_xdist_value_set_by_the_caller_is_kept(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    env = dict(os.environ, PYTEST_XDIST_AUTO_NUM_WORKERS='7')
+    code, out, _err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder, env=env)
+    assert code == 0 and 'XDIST=7' in out
+
+
+def test_ac7_no_xdist_variable_for_a_fixed_worker_count_or_serial_mode(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    code, out, _err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', '2', 'test_x.py'], cwd=folder)
+    assert code == 0 and 'XDIST=unset' in out
+    serial_home = tmp_path / 'serial-home'
+    serial_home.mkdir()
+    code, out, _err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder,
+                              env=dict(os.environ, ORION_RUN_HOME=str(serial_home)))
+    assert code == 0 and 'XDIST=unset' in out
+
+
+# ------------------------------------------------------------------------------------------------ AC-9 telemetry
+
+FIELDS = {'ts', 'label', 'mode', 'cpu', 'ram_gb', 'exclusive', 'wait_s', 'run_s', 'exit'}
+
+
+def test_ac9_slots_run_appends_one_row_with_every_field(home):
+    code, _out, _err = run_cli('--cpu', '2', '--ram', '1.5', '--label', 'my-run',
+                               command=[PYTHON, '-c', 'import sys;sys.exit(3)'])
+    assert code == 3
+    rows = telemetry_rows(home)
+    assert len(rows) == 1 and set(rows[0]) == FIELDS
+    row = rows[0]
+    assert (row['label'], row['mode'], row['cpu'], row['ram_gb'], row['exclusive'], row['exit']) == \
+           ('my-run', 'slots', 2, 1.5, False, 3)
+    assert row['ts'].endswith('+00:00') and row['wait_s'] >= 0 and row['run_s'] >= 0
+
+
+def test_ac9_serial_run_appends_one_row(isolated_run_home):
+    code, _out, _err = run_cli('--label', 'plain', command=[PYTHON, '-c', 'pass'])
+    assert code == 0
+    rows = telemetry_rows(isolated_run_home)
+    assert len(rows) == 1 and set(rows[0]) == FIELDS
+    assert (rows[0]['mode'], rows[0]['exclusive'], rows[0]['exit']) == ('serial', True, 0)
+
+
+def test_ac9_a_timeout_is_recorded_with_its_wait(home, started, tmp_path):
+    start(started, hold_command(tmp_path, 'a', 6), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    code, _out, _err = run_cli('--wait-max', '0', '--cpu', '1')
+    assert code == 75
+    row = telemetry_rows(home)[-1]
+    assert row['exit'] == 75 and row['run_s'] == 0.0
+
+
+def test_ac9_rows_append(home):
+    for _ in range(2):
+        assert run_cli()[0] == 0
+    assert len(telemetry_rows(home)) == 2
+
+
+@pytest.mark.parametrize('how', ['file-instead-of-folder', 'folder-instead-of-file'])
+def test_ac9_a_telemetry_write_failure_never_fails_the_run(isolated_run_home, tmp_path, how):
+    blocked = tmp_path / 'blocked-home'
+    blocked.mkdir()
+    if how == 'file-instead-of-folder':
+        (blocked / '.claude').write_text('a file where the folder should be', encoding='utf-8')
+    else:
+        (blocked / '.claude' / 'state' / 'orion-run.jsonl').mkdir(parents=True)
+    code, out, _err = run_cli(command=[PYTHON, '-c', 'print("still-ran")'], env=dict(os.environ, ORION_RUN_HOME=str(blocked)))
+    assert code == 0 and 'still-ran' in out
+
+
+def test_ac9_write_telemetry_swallows_errors(monkeypatch, tmp_path):
+    (tmp_path / 'a-file').write_text('x', encoding='utf-8')
+    monkeypatch.setenv('ORION_RUN_HOME', str(tmp_path / 'a-file'))  # a file as home: no folder can be made in it
+    orion_run.write_telemetry({'a': 1})  # must not raise
+    monkeypatch.setattr(orion_run, 'telemetry_file', lambda: (_ for _ in ()).throw(RuntimeError('no home')))
+    orion_run.write_telemetry({'a': 1})

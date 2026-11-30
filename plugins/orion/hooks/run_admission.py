@@ -19,9 +19,10 @@ the decision is made and the locks are taken there, so no two waiters decide on 
   (run_locks.SlotSet, all-or-nothing). An exclusive run: the legacy lock exclusive only (run_locks.try_exclusive, the
   very call of older orion-run versions), which already excludes every shared holder. On any miss everything taken in
   that try is released before the section ends.
-* RAM. A run starts only if available RAM - RAM declared by runs admitted in the last RECENT_WINDOW_S seconds >=
+* RAM. A shared run starts only if available RAM - RAM declared by runs admitted in the last RECENT_WINDOW_S seconds >=
   weight.ram_gb + settings.ram_margin_gb (the live reading lags behind a run that has just started). The head check uses
-  the same number. Readers: Windows GlobalMemoryStatusEx.ullAvailPhys (ctypes, dwLength set); Linux /proc/meminfo
+  the same number. An EXCLUSIVE run skips the RAM check (orchestrator decision 2026-11-30): it runs alone, so slots must
+  not make it wait longer than serial mode would; it still records its declared RAM in the recent admissions. Readers: Windows GlobalMemoryStatusEx.ullAvailPhys (ctypes, dwLength set); Linux /proc/meminfo
   MemAvailable; any other system: no reading, the RAM check is skipped and one note is printed. GB means 2**30 bytes.
 * Recent admissions. A small JSON file (RECENT_FILE in the slots folder) lists {pid, ram_gb, at} of recent admissions.
   It is read and written only inside admission(), written by atomic replace. `at` is time.time(), not the monotonic
@@ -31,10 +32,9 @@ the decision is made and the locks are taken there, so no two waiters decide on 
   waits for. After wait_max_s it raises orion_run.LockTimeout (wait_max_s = 0: exactly one try). A lock file that cannot be
   used raises orion_run.LockError. Both carry a "Fix:" hint.
 
-Not done here (orion_run wiring, Task 4): the holder hint file, ORION_HEAVY_LOCK_HELD for nested runs, telemetry, xdist.
-NOTE for the wiring: orion_run.py runs as `__main__`, so the `orion_run` imported here is a second module object; its
-LockTimeout and LockError are not the `__main__` classes. The caller must catch these (run_admission.orion_run.*) or
-register itself as sys.modules['orion_run'] before importing this module.
+Not done here (done by orion_run.py): the holder hint file, ORION_HEAVY_LOCK_HELD and the held marker for nested runs,
+telemetry, xdist. NOTE: orion_run.py runs as `__main__`, so it registers itself as sys.modules['orion_run'] before importing
+this module; the LockTimeout and LockError raised here are then the classes it catches.
 
 Threat table (skill orion:threat-analysis; scope: agent or user mistakes and planted or garbage files, not a local
 attacker; the lock primitives' own rows are in run_locks.py):
@@ -47,6 +47,7 @@ attacker; the lock primitives' own rows are in run_locks.py):
 | Wall clock of the `at` field (time.time) | the OS, NTP, the user | a step back of minutes, a step forward | RAM overcommit or a long stall | an entry counts only while 0 <= now - at <= 30 s: a step back drops entries (weaker RAM protection for at most one window, accepted), a step forward ends the window early (same); waits and the deadline use the monotonic clock | test_recent_entries_outside_the_window_or_invalid_are_dropped |
 | A miss in the middle of a try | this run | slots busy after the shared legacy lock was taken | DoS (a waiter keeps exclusive runs out) | every miss releases what that try took before the section ends | test_a_waiter_holds_nothing_between_tries |
 | RAM reader | the OS; a test | exception, None, NaN, negative | DoS or overcommit | a reader error or a non-finite or negative value is "no reading": the RAM check is skipped with one note (CPU slots still bound the load); fail open is chosen because a closed check would block every run forever on that machine | test_bad_ram_reading_skips_check_with_one_note |
+| RAM of an exclusive run | the weight (user config, CLI, inference) | exclusive run with little free RAM | Freeze by overcommit | not guarded on purpose: an exclusive run is alone on the machine (it holds the legacy lock exclusively), exactly as in serial mode; a RAM wait would make slots slower than serial. Shared runs keep the check | test_exclusive_run_skips_the_ram_check |
 | Weight and settings from the caller | run_slots (user config, CLI) | cpu above the budget or < 1, ram_gb negative | overlap beyond the budget | a shared weight whose cpu is outside 1..cpu_slots is handled as exclusive (safe side); ram_gb below 0 counts as 0 | test_out_of_budget_weight_runs_exclusive |
 | Admission lock busy (a stuck process) | another run | held for minutes | DoS | each try waits at most min(10 s, the time left); a busy section is a miss, the run keeps its place and gives up at wait_max_s with LockTimeout | test_busy_admission_is_a_miss_then_timeout |
 | Interrupt or exception inside the wait or the body | user (Ctrl-C), the command | KeyboardInterrupt between taking the lock and the slots | DoS (a reservation left behind) | one try/finally releases slots, legacy lock and ticket on every exit; the kernel releases them if the process dies | test_release_on_exception, test_release_on_keyboard_interrupt |
@@ -332,7 +333,7 @@ class _Run:
         if head_demand is not None and (me.exclusive or head_demand.exclusive):
             raise _Wait(head_reason(head_demand))
         recent = load_recent(self.directory, now_wall)
-        available = self.read_ram()
+        available = None if me.exclusive else self.read_ram()  # an exclusive run is alone: no RAM wait (decision 2026-11-30)
         recent_gb = sum(e['ram_gb'] for e in recent)
         ram_free = None if available is None else available - recent_gb
         need = me.ram_gb + self.margin

@@ -408,6 +408,21 @@ def test_ac6_waits_with_ram_numbers_and_starts_when_ram_frees():
     waiting.finish()
 
 
+def test_exclusive_run_skips_the_ram_check():
+    """An exclusive run is alone, so slots must not make it wait longer than serial: no RAM wait, and no reader call."""
+    calls = []
+
+    def reader():
+        calls.append(1)
+        return 0.5
+
+    with acquire(12, exclusive=True, ram=6.0, margin=2.0, reader=reader):
+        pass
+    assert calls == [], 'an exclusive run must not read the RAM'
+    text = refused(1, ram=6.0, margin=2.0, reader=reader)  # a shared run keeps the check
+    assert 'RAM:' in text and calls
+
+
 def test_recent_admission_is_subtracted_for_30_seconds():
     reader = lambda: 7.0  # noqa: E731
     with acquire(1, ram=3.0, margin=2.0, reader=reader):  # 7 >= 3 + 2
