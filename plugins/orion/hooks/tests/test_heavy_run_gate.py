@@ -659,3 +659,82 @@ def test_workers_full_suite_forms_are_denied_through_orion_run(command):
 ])
 def test_workers_narrow_runs_pass_through_orion_run(command):
     assert verdict(command, agent='software-engineer') == PASS
+
+
+# Round audit-a-r1
+HASHTABLE_MENTIONS = [
+    "$pkg.devDependencies = @{ jest = '^29.0.0' }",
+    "$deps = @{ pytest = '8.3'; tox = '4.0' }",
+    '$h = @{ vitest = 1 }',
+    '[pscustomobject]@{ tox = 1 } | Format-Table',
+    "$deps = @{\n  pytest = '8.3'\n  nox = '2024'\n}",
+    "$d = @{ 'jest' = 1; coverage = 2 }",
+    '$cfg += @{ karma = 1 }',
+]
+
+
+@pytest.mark.parametrize('command', HASHTABLE_MENTIONS)
+def test_powershell_hashtable_entries_are_data_not_launches(command):
+    assert verdict(command, tool='PowerShell') == PASS
+
+
+def test_powershell_hashtable_next_to_a_real_launch_still_denies():
+    assert verdict('$h = @{ jest = 1 }; pytest tests/a.py', tool='PowerShell') == LOCK
+    assert verdict('Measure-Command { pytest } ; $h = @{ tox = 1 }', tool='PowerShell') == LOCK
+
+
+# survivors of round audit-a-r1 (the reviewer's rows): assignment word, `-eq` comparison, -mMODULE
+@pytest.mark.parametrize('command,tool,agent,want', [
+    ('$out= pytest tests/test_a.py -q', 'PowerShell', None, LOCK),
+    ("if ($name -eq 'pytest') { Write-Host ok }", 'PowerShell', None, PASS),
+    ("$list -contains 'tox'", 'PowerShell', None, PASS),
+    ('orion-run -- python -mpytest', 'Bash', 'software-engineer', WORKER),
+    ('orion-run -- python -mpytest tests/test_a.py -x', 'Bash', 'software-engineer', PASS),
+])
+def test_survivor_rows(command, tool, agent, want):
+    assert verdict(command, tool=tool, agent=agent) == want
+
+
+@pytest.mark.parametrize('command', ['tox -l', 'tox -a', 'nox -l', 'tox --listenvs', 'nox --list'])
+def test_runner_information_flags_pass(command):
+    assert verdict(command) == PASS
+
+
+@pytest.mark.parametrize('command', ['pytest -l tests/test_a.py', 'pytest -l', 'tox -e py311', 'nox -s tests', 'jest -l'])
+def test_dash_l_is_information_only_for_tox_and_nox(command):
+    assert verdict(command) == LOCK
+
+
+@pytest.mark.parametrize('command', ['python -Im pytest tests', 'python -um pytest', 'python -Bm pytest', 'python -IBm pytest',
+                                     'python3 -Impytest', 'python -Im unittest', 'python -Im coverage run -m pytest'])
+def test_python_flag_clusters_ending_in_m_run_the_module(command):
+    assert verdict(command) == LOCK
+
+
+@pytest.mark.parametrize('command', ['python -Im pip install pytest', 'python -Im venv x', 'python -Imc pytest',
+                                     'python -cm pytest', 'python -Wm pytest', 'python -Xm pytest', 'python -Im', 'python -I'])
+def test_python_flag_clusters_for_other_modules_pass(command):
+    assert verdict(command) == PASS
+
+
+def test_workers_python_cluster_form_is_a_full_suite_through_orion_run():
+    assert verdict('orion-run -- python -Im pytest', agent='software-engineer') == WORKER
+    assert verdict('orion-run -- python -Im pytest tests/test_a.py', agent='software-engineer') == PASS
+
+
+@pytest.mark.parametrize('command', ['hatch test', 'hatch test tests/a.py', 'hatch -v test', 'npm it', 'npm install-test',
+                                     'npm cit', 'pnpm it', 'deno test', 'deno test src/a_test.ts', 'uv run hatch test'])
+def test_more_runners_are_launches(command):
+    assert verdict(command) == LOCK
+
+
+@pytest.mark.parametrize('command', ['hatch env show', 'hatch run lint', 'hatch build', 'deno fmt', 'deno run main.ts',
+                                     'deno test --help', 'npm install', 'npm init', 'npm run build', 'hatch test --help'])
+def test_other_hatch_deno_npm_commands_pass(command):
+    assert verdict(command) == PASS
+
+
+def test_workers_hatch_deno_npm_it_full_suites_are_denied_through_orion_run():
+    for command in ('orion-run -- hatch test', 'orion-run -- npm it', 'orion-run -- deno test'):
+        assert verdict(command, agent='software-engineer') == WORKER, command
+    assert verdict('orion-run -- hatch test tests/test_a.py', agent='software-engineer') == PASS

@@ -7,7 +7,8 @@ impossible to do by accident.
 
 What it denies (JSON with permissionDecision "deny", exit 0; the reason carries the exact replacement):
   G1  a test runner or a project heavy command in command position of any segment, not through orion-run. Runners:
-      pytest (also `python -m pytest`, `uv run [--] pytest`, `poetry run`, ...), `python -m unittest`, tox, nox,
+      pytest (also `python -m pytest`, `uv run [--] pytest`, `poetry run`, ...), `python -m unittest` (also `python -Im pytest`: a cluster of flags ending in `m`), tox, nox, `hatch test`,
+      `deno test`, `npm it` / `npm install-test`,
       `coverage run -m <runner>`, `dotnet test`, vitest, jest, karma, `npm|pnpm|yarn test` (and `run test*`),
       `yarn|pnpm|bun <runner>` (`yarn jest`, `pnpm vitest run`), `ng test`, `playwright test`, stryker (also
       `dotnet stryker`), reached through npx / pnpm exec / uvx / yarn workspace / xargs / env assignments / time /
@@ -37,7 +38,10 @@ Limits (documented, not hidden): the command is split into segments by a small t
 parentheses, backticks, comments, heredocs, "$(...)" substitutions; for PowerShell the backtick is an escape and a
 backtick at the end of a line continues it). A launch nested in `bash -c "..."`, `pwsh -Command "..."`, `eval`, a
 variable program or an alias is NOT seen; neither is `$x=cmd` written without a space, and a PowerShell script block
-written as a bare argument of a mention (`Write-Host {pytest}`) is read as code. The aim is to stop an agent's mistake, not a person working around it.
+written as a bare argument of a mention (`Write-Host {pytest}`) is read as code. A PowerShell word followed by a separate
+`=` (`jest = '^29'` inside `@{ ... }`) is a hashtable entry or assignment, never a launch. Not seen, on purpose (cover
+project commands with `heavy_commands`): make, just, Invoke-Expression / iex, `$x =pytest`, `[string]$x = pytest`,
+`$a, $b = pytest`, `${x} = pytest`, `pwsh -Command "..."`, `cmd /c ...`. tox -l / -a and nox -l only list. The aim is to stop an agent's mistake, not a person working around it.
 
 Fail open: malformed input, an unreadable config or any internal error exits 0 with no output, like the other gates.
 Python 3.9+, standard library only.
@@ -80,6 +84,9 @@ RUN_SUBCOMMANDS = {'vitest': {'run', 'watch'}, 'karma': {'start'}, 'stryker': {'
 MODULE_RUNNERS = {'pytest', 'unittest', 'tox', 'nox'}
 DIRECT_BINARIES = RUNNERS | {'playwright', 'ng'}  # `yarn jest`, `pnpm vitest run`, `bun vitest`: the package binary by name
 COVERAGE_VALUED = {'--rcfile', '--include', '--omit', '--source', '--data-file', '--context', '--debug', '--concurrency'}
+INFO_FLAGS_BY_RUNNER = {'tox': {'-l', '-a'}, 'nox': {'-l'}}  # never `-l` globally: pytest -l is --showlocals
+TEST_ALIASES = {'test', 't', 'tst', 'it', 'cit', 'install-test', 'install-ci-test'}  # npm test, npm it, npm install-test
+PYTHON_MODULE_FLAG = re.compile(r'^-([BbdEiIOqsSuvx]*)m(.*)$')  # -m, -mpytest, -Im, -Impytest (flags without a value)
 PS_ASSIGN_OPERATORS = {'=', '+=', '-=', '*=', '/=', '%=', '??='}
 PS_ASSIGN_WORD = re.compile(r'^\$[\w:.]+(?:[+\-*/%]|\?\?)?=$')
 PACKAGE_MANAGERS = {'npm', 'pnpm', 'yarn', 'bun'}
@@ -345,16 +352,23 @@ def resolve(words: list):
         k = 0
         while k < len(rest):
             w = rest[k]
-            if w == '-m' and k + 1 < len(rest):
+            flag = PYTHON_MODULE_FLAG.match(w)
+            if flag and flag.group(2):
+                return module_runner(flag.group(2), rest[k + 1:])
+            if flag and k + 1 < len(rest):
                 return module_runner(rest[k + 1], rest[k + 2:])
-            if w.startswith('-m') and len(w) > 2 and not w.startswith('--'):
-                return module_runner(w[2:], rest[k + 1:])
             if w in ('-c', '-') or not w.startswith('-'):
                 return None
             k += 2 if w in ('-X', '-W') else 1
         return None
     if prog == 'coverage':
         return coverage_run(rest)
+    if prog in ('hatch', 'deno'):
+        i = skip_options(rest, 0)
+        if rest[i:i + 1] == ['test']:
+            return runner(prog + ' test', rest[i + 1:])
+        if prog == 'deno':
+            return None
     if prog == 'playwright':
         i = skip_options(rest, 0)
         return runner('playwright test', rest[i + 1:]) if rest[i:i + 1] == ['test'] else None
@@ -405,7 +419,7 @@ def coverage_run(args: list):
 
 def runner(name: str, args: list, subcommands=None):
     """A Launch unless the arguments only ask for information (--collect-only, --version, --help ...)."""
-    if any(a in SAFE_FLAGS for a in args):
+    if any(a in SAFE_FLAGS for a in args) or any(a in INFO_FLAGS_BY_RUNNER.get(name, ()) for a in args):
         return None
     subs = subcommands if subcommands is not None else RUN_SUBCOMMANDS.get(name, ())
     if args and args[0] in subs:
@@ -429,8 +443,8 @@ def package_manager(prog: str, rest: list):
         return resolve(tail[j:]) if j < len(tail) else None
     if word == 'workspace' and prog == 'yarn':  # yarn workspace <name> <command>
         return package_manager(prog, tail[1:]) if len(tail) > 1 else None
-    if word in ('test', 't', 'tst') or (prog in ('pnpm', 'yarn') and is_test_script(word)):
-        return runner(prog + ' ' + word, tail)
+    if word in TEST_ALIASES or (prog in ('pnpm', 'yarn') and is_test_script(word)):
+        return runner(prog + ' ' + ('test' if word in TEST_ALIASES else word), tail)
     if word in ('run', 'run-script') and tail:
         j = skip_options(tail, 0, VALUED_WRAPPER_OPTIONS)
         if j < len(tail) and is_test_script(tail[j]):
@@ -535,6 +549,8 @@ def inspect(command: str, patterns: list, fragments: list, worker: bool, cwd=Non
             continue
         if i and tokens[i].quoted and (PS_ASSIGN_WORD.match(words[i - 1]) or words[i - 1] in PS_ASSIGN_OPERATORS):
             continue  # `$x = "pytest"` assigns a string, it does not run it
+        if powershell and i + 1 < len(words) and words[i + 1] in PS_ASSIGN_OPERATORS:
+            continue  # `jest = '^29'` inside `@{ ... }` is a hashtable entry, not a launch
         launch, heavy = evaluate(words[i:], patterns)
         text = ' '.join(command[tokens[i].start:tokens[-1].end].split())[:SEGMENT_TEXT_MAX]
         if launch is not None and launch.through:  # compliant, except a worker's full suite
