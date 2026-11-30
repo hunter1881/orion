@@ -133,7 +133,7 @@ def check_margin(value, where, notes):
     return None
 
 
-def load_settings(project_dir, home=None) -> Settings:
+def load_settings(project_dir, home=None, total_ram_gb=None) -> Settings:
     """Merge the user and project files. The project can only tighten: a project "serial" wins; the rest of it is ignored."""
     notes = []
     user_path = user_file(home)
@@ -148,6 +148,10 @@ def load_settings(project_dir, home=None) -> Settings:
     mode = check_mode(user['heavy_run_mode'], user_path, notes) if 'heavy_run_mode' in user else None
     slots = check_cpu_slots(user['cpu_slots'], user_path, notes, maximum) if 'cpu_slots' in user else None
     margin = check_margin(user['ram_margin_gb'], user_path, notes) if 'ram_margin_gb' in user else None
+    if margin is not None and is_number(total_ram_gb) and total_ram_gb > 0 and margin > total_ram_gb:
+        notes.append('orion-run: ram_margin_gb in %s is %g GB, above the total RAM of this machine (%.1f GB); %.1f GB '
+                     'is used.' % (user_path, margin, total_ram_gb, total_ram_gb))
+        margin = float(total_ram_gb)
     if 'heavy_run_mode' in project:
         project_mode = check_mode(project['heavy_run_mode'], project_path, notes)
         mode = MODE_SERIAL if project_mode == MODE_SERIAL else mode

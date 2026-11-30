@@ -82,11 +82,11 @@ MEMINFO = '/proc/meminfo'
 
 # ---------------------------------------------------------------------------------------------- RAM readers
 
-def parse_meminfo(text):
-    """GB of MemAvailable in a /proc/meminfo text, or None when the line is missing or malformed."""
+def parse_meminfo(text, field='MemAvailable'):
+    """GB of `field` (MemAvailable, MemTotal) in a /proc/meminfo text, or None when the line is missing or malformed."""
     for line in text.splitlines():
         name, _, rest = line.partition(':')
-        if name.strip() == 'MemAvailable':
+        if name.strip() == field:
             parts = rest.split()
             if parts and parts[0].isdigit() and (len(parts) == 1 or parts[1].lower() == 'kb'):
                 return int(parts[0]) * 1024 / GB
@@ -94,12 +94,12 @@ def parse_meminfo(text):
     return None
 
 
-def _linux_available_gb():
+def _linux_meminfo_gb(field):
     with open(MEMINFO, encoding='ascii', errors='replace') as handle:
-        return parse_meminfo(handle.read(65536))
+        return parse_meminfo(handle.read(65536), field)
 
 
-def _windows_available_gb():
+def _windows_status():
     import ctypes
     from ctypes import wintypes
 
@@ -117,15 +117,29 @@ def _windows_available_gb():
     kernel32.GlobalMemoryStatusEx.restype = wintypes.BOOL
     if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
         return None
-    return status.ullAvailPhys / GB
+    return status
 
 
 def read_available_ram_gb():
     """Available physical RAM of this machine in GB, or None when this system gives no reading."""
     if os.name == 'nt':
-        return _windows_available_gb()
+        status = _windows_status()
+        return None if status is None else status.ullAvailPhys / GB
     if sys.platform.startswith('linux'):
-        return _linux_available_gb()
+        return _linux_meminfo_gb('MemAvailable')
+    return None
+
+
+def read_total_ram_gb():
+    """Total physical RAM of this machine in GB, or None when unknown (any error included): no clamp then."""
+    try:
+        if os.name == 'nt':
+            status = _windows_status()
+            return None if status is None else status.ullTotalPhys / GB
+        if sys.platform.startswith('linux'):
+            return _linux_meminfo_gb('MemTotal')
+    except Exception:  # noqa: BLE001 - unknown total: no clamp
+        return None
     return None
 
 
@@ -324,6 +338,7 @@ class _Run:
         if self.ticket is None:
             self.ticket = run_locks.Ticket.create(self.directory, ticket_info(self.demand))
         tickets = run_locks.live_tickets(self.directory)
+        run_locks.sweep_markers(self.directory)  # markers of killed slots runs (they prove nothing once unlocked)
         others = [t for t in tickets if t.seq != self.ticket.seq]
         listed = len(others) < len(tickets)
         # My ticket file gone (removed by hand): every other ticket counts as ahead of me, the safe side.
@@ -403,6 +418,9 @@ def acquire_slots(weight, settings, label, wait_max_s, poll_s, stream, ram_reade
     wait_max_s = max(0.0, float(wait_max_s))
     poll_s = max(MIN_POLL_S, float(poll_s))
     reader = ram_reader if ram_reader is not None else read_available_ram_gb
+    why = orion_run.sanitize(getattr(weight, 'reason', ''), LABEL_MAX)
+    needs = ('this run needs the machine alone' if demand.exclusive else
+             f'this run needs {demand.cpu} slots and {demand.ram_gb:g} GB') + (f': {why}' if why else '')
     try:
         directory = run_locks.slots_dir()
         run_locks.ensure_dir(directory)
@@ -428,8 +446,8 @@ def acquire_slots(weight, settings, label, wait_max_s, poll_s, stream, ram_reade
             now = clock()
             if told_at is None or now - told_at >= MESSAGE_EVERY_S:
                 told_at = now
-                print(f'{TOOL}: waiting for resources: {reason}. Waiting up to {wait_max_s / 60:g} min; nothing to '
-                      f'remove, it starts when they free.', file=stream, flush=True)
+                print(f'{TOOL}: waiting for resources ({needs}): {reason}. Waiting up to {wait_max_s / 60:g} min; '
+                      f'nothing to remove, it starts when they free.', file=stream, flush=True)
             if now >= deadline:
                 raise orion_run.LockTimeout(
                     f'{TOOL}: gave up after {wait_max_s / 60:g} min waiting for resources: {reason}. Fix: wait for '

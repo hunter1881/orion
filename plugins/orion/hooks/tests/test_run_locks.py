@@ -667,3 +667,89 @@ def test_unexpected_windows_error_raises(slots):
 def test_open_lock_file_problem_is_a_lock_error_with_a_fix(tmp_path):
     with pytest.raises(run_locks.LockError, match='Fix:'):
         run_locks.open_lock_file(tmp_path / 'missing' / 'x', create=False)
+
+
+# ------------------------------------------------------------------------------------------------ R1 m3 and marker sweep
+
+def test_m3_planted_folder_at_the_highest_number_does_not_hide_new_tickets(slots):
+    slots.mkdir(parents=True)
+    (slots / 'ticket-999999999999.lock').mkdir()
+    with Ticket.create(slots) as ticket:
+        with admission(slots):
+            listed = [t.seq for t in live_tickets(slots)]
+        assert ticket.seq in listed, f'NEW TICKET HIDDEN: seq {ticket.seq} not in {listed}'
+        assert ticket.seq == 1
+    assert (slots / 'ticket-999999999999.lock').is_dir()
+
+
+def test_m3_dead_file_at_the_highest_number_is_cleaned_and_numbering_goes_on(slots):
+    slots.mkdir(parents=True)
+    (slots / 'ticket-999999999999.lock').write_text('{}')  # never locked: dead
+    with Ticket.create(slots) as ticket:
+        assert ticket.seq == 1
+    assert not (slots / 'ticket-999999999999.lock').exists()
+
+
+def test_m3_live_ticket_at_the_highest_number_fails_closed(slots):
+    slots.mkdir(parents=True)
+    fd = run_locks.open_lock_file(slots / 'ticket-999999999999.lock')
+    try:
+        assert run_locks.try_exclusive(fd)
+        with pytest.raises(run_locks.LockError) as caught:
+            Ticket.create(slots)
+        assert 'limit' in str(caught.value) and 'Fix:' in str(caught.value)
+    finally:
+        os.close(fd)
+
+
+def test_m3_longer_ticket_names_still_count(slots):
+    slots.mkdir(parents=True)
+    fd = run_locks.open_lock_file(slots / 'ticket-0000000000005.lock')  # 13 digits
+    try:
+        assert run_locks.try_exclusive(fd)
+        with admission(slots):
+            assert [t.seq for t in live_tickets(slots)] == [5]
+    finally:
+        os.close(fd)
+
+
+def test_m3_huge_counter_is_garbage(slots):
+    with Ticket.create(slots):
+        pass
+    with open(slots / run_locks.ADMISSION_FILE, 'r+b') as handle:
+        handle.seek(run_locks.COUNTER_OFFSET)
+        handle.write(b'%020d' % (10 ** 15))
+    with Ticket.create(slots) as ticket:
+        assert ticket.seq == 1
+
+
+def old_marker(slots, name, age=60.0):
+    path = slots / name
+    path.write_text('')
+    past = time.time() - age
+    os.utime(path, (past, past))
+    return path
+
+
+def test_sweep_removes_only_old_unlocked_regular_markers(slots):
+    slots.mkdir(parents=True)
+    stale = old_marker(slots, 'held-111.lock')
+    young = old_marker(slots, 'held-222.lock', age=0.0)
+    locked = old_marker(slots, 'held-333.lock')
+    (slots / 'held-444.lock').mkdir()
+    other = old_marker(slots, 'notes-555.lock')
+    fd = run_locks.open_lock_file(locked)
+    try:
+        assert run_locks.try_exclusive(fd)
+        with admission(slots):
+            removed = run_locks.sweep_markers(slots)
+    finally:
+        os.close(fd)
+    assert removed == ['held-111.lock'] and not stale.exists()
+    assert young.exists() and locked.exists() and (slots / 'held-444.lock').is_dir() and other.exists()
+
+
+def test_sweep_needs_the_admission_lock(slots):
+    slots.mkdir(parents=True)
+    with pytest.raises(RuntimeError):
+        run_locks.sweep_markers(slots)

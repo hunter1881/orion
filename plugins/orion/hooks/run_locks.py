@@ -31,6 +31,8 @@ Threat table (skill orion:threat-analysis; scope: agent or user mistakes and pla
 | Planted files in slots/ (slot-99, ticket-* garbage, a folder named like a ticket, a symlink) | downloaded content, a mistake | `ticket-999999999999.lock` never locked; dir named ticket-...; slot-07 with count 4 | DoS (FIFO blocked, slot stranded), Tampering (writing through a link) | stale slot indexes ignored; a ticket counts as live only while its lock is held by someone else; unopenable entries are skipped, never removed unless proven dead; O_NOFOLLOW on POSIX; slot and ticket files of others are never written | test_planted_*, test_slot_file_content_untouched |
 | Ticket info payload | the waiter that wrote it | > 4096 bytes, not JSON, not an object | DoS of the reader | read capped at 4096 bytes, any parse problem gives {} | test_ticket_info_garbage_is_empty |
 | Counter after the admission byte | any run under the lock | garbage, or lower than tickets on disk | wrong FIFO order | seq = max(counter, highest ticket on disk) + 1, garbage counts as 0 | test_ticket_sequence_survives_garbage_counter |
+| Highest ticket number (round-1 m3) | a planted entry, a stuck process | folder `ticket-999999999999.lock`; a live ticket at that number; a 13-digit name | DoS (new tickets past \d{12} were invisible: FIFO off) | names match \d{12,}; only regular files count for the next number; a dead one past the limit is cleaned; a live one past it gives LockError with a fix (fail closed) | test_m3_* |
+| Nesting markers held-<pid>.lock | killed slots runs, planted files | stale unlocked marker; a marker between creation and lock | DoS (stale files pile up) or a false 'not nested' | sweep_markers() inside admission removes a regular marker it can lock and that is older than MARKER_MIN_AGE_S; locked, young, odd entries stay | test_sweep_* |
 | Process death (TerminateProcess, SIGKILL) | the OS, the user | holder killed while holding slots, shared lock or ticket | DoS (stale reservation) | kernel-owned locks, no PID ledger; dead tickets removed on the next read | test_killed_* |
 | Descriptor inheritance | child processes of the run | child with close_fds=False outlives the run | DoS (child keeps a slot) | os.open default non-inheritable; asserted | test_fds_are_not_inheritable, test_child_cannot_keep_a_slot |
 | Unexpected lock errors (EBADF, other winerror) | the OS | an error that is not "busy" | silent overlap if read as success, endless wait if read as busy | raised as LockError with a fix hint (fail closed) | test_posix_* (mocked), test_unexpected_windows_error_raises |
@@ -43,6 +45,7 @@ import errno
 import json
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,8 +53,11 @@ from pathlib import Path
 LOCK_ENV = 'ORION_HEAVY_LOCK'
 SLOTS_DIRNAME = 'slots'
 ADMISSION_FILE = 'admission.lock'
-TICKET_RE = re.compile(r'ticket-(\d{12})\.lock')
+TICKET_RE = re.compile(r'ticket-(\d{12,})\.lock')  # 12 digits are written; longer names still count (fail safe)
 SEQ_WIDTH = 12
+SEQ_LIMIT = 10 ** SEQ_WIDTH
+MARKER_RE = re.compile(r'held-(\d+)\.lock')
+MARKER_MIN_AGE_S = 10.0  # a marker younger than this may be between its creation and its lock: never swept
 COUNTER_OFFSET = 1  # the counter lives after the locked byte of admission.lock
 COUNTER_WIDTH = 20
 INFO_OFFSET = 1  # ticket info lives after the locked byte (Windows byte-range locks block reads of the locked range)
@@ -357,6 +363,13 @@ def _ticket_entries(directory):
     return sorted(found)
 
 
+def _is_regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(str(path)).st_mode)
+    except OSError:
+        return False
+
+
 def _read_info(fd):
     try:
         os.lseek(fd, INFO_OFFSET, os.SEEK_SET)
@@ -393,9 +406,22 @@ class Ticket:
 
     @classmethod
     def _create_locked(cls, adm, info, payload):
-        entries = _ticket_entries(adm.directory)
-        seq = max(adm.read_counter(), entries[-1][0] if entries else 0) + 1
+        # Round-1 finding m3: only regular files count for the next number (a planted folder or link named like a
+        # ticket never pushes it); a counter at or above the limit is garbage. If a dead file still pushes the number
+        # past the limit, the dead tickets are cleaned and only live ones count; past the limit even then: LockError.
+        counter = adm.read_counter()
+        counter = counter if counter < SEQ_LIMIT else 0
+        regular = [seq for seq, path in _ticket_entries(adm.directory) if _is_regular(path)]
+        seq = max(counter, regular[-1] if regular else 0) + 1
+        if seq >= SEQ_LIMIT:
+            live = live_tickets(adm.directory)
+            seq = max(counter, live[-1].seq if live else 0) + 1
         while True:
+            if seq >= SEQ_LIMIT:
+                raise LockError(f'the ticket sequence in {adm.directory} reached {seq}, above the {SEQ_WIDTH}-digit '
+                                f'limit, because a live process holds a ticket with that number. Fix: end the process '
+                                f'that holds ticket-{seq - 1}.lock (or the highest ticket file there); the files free '
+                                f'themselves when it exits.')
             path = adm.directory / f'ticket-{seq:0{SEQ_WIDTH}d}.lock'
             try:
                 fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
@@ -434,6 +460,50 @@ class Ticket:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def sweep_markers(directory):
+    """Remove nesting markers (held-<pid>.lock) that nobody holds: a killed slots run leaves its file behind. Call it
+    inside admission(directory). A marker younger than MARKER_MIN_AGE_S is left alone (its creator may not have locked
+    it yet); a marker that is locked, unopenable or not a regular file is left alone. Returns the names removed."""
+    directory = Path(directory)
+    if _key(directory) not in _ADMISSIONS:
+        raise RuntimeError(f'sweep_markers() must run inside admission({directory!s})')
+    try:
+        names = os.listdir(str(directory))
+    except OSError:
+        return []
+    removed = []
+    now = time.time()
+    for name in names:
+        if not MARKER_RE.fullmatch(name):
+            continue
+        path = directory / name
+        try:
+            info = os.lstat(str(path))
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or now - info.st_mtime < MARKER_MIN_AGE_S:
+            continue
+        try:
+            fd = os.open(str(path), os.O_RDWR | _NOFOLLOW)
+        except OSError:
+            continue
+        stale = False
+        try:
+            if try_exclusive(fd):
+                stale = True
+                unlock(fd)
+        except (OSError, LockError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if stale:
+            with contextlib.suppress(OSError):
+                os.remove(str(path))
+                removed.append(name)
+    return removed
 
 
 def live_tickets(directory):

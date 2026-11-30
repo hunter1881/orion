@@ -326,7 +326,7 @@ def test_ac7_fixed_worker_count_gets_the_cap_and_serial_mode_none(home, tmp_path
 
 # ------------------------------------------------------------------------------------------------ AC-9 telemetry
 
-FIELDS = {'ts', 'label', 'mode', 'cpu', 'ram_gb', 'exclusive', 'wait_s', 'run_s', 'exit'}
+FIELDS = {'ts', 'label', 'mode', 'cpu', 'ram_gb', 'exclusive', 'wait_s', 'run_s', 'exit', 'reason'}
 
 
 def test_ac9_slots_run_appends_one_row_with_every_field(home):
@@ -541,3 +541,69 @@ def test_m2_exclusive_and_non_pytest_runs_are_not_capped(home, tmp_path):
     folder = fake_pytest_dir(tmp_path)
     code, out, err = run_cli('--exclusive', command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder)
     assert code == 0 and xdist_seen(out) == 'unset', (out, err)
+
+
+# ------------------------------------------------------------------------------------------------ R1 m4, m5, m6
+
+def test_m4_ram_above_the_total_exits_2_with_the_reason(home):
+    code, _out, err = run_cli('--wait-max', '0', '--ram', '100000')
+    assert code == 2, f'NO RAM LIMIT: --ram 100000 gave exit {code}'
+    assert 'above the total RAM of this machine' in err
+
+
+def test_m4_margin_above_the_total_is_clamped_with_a_note(home):
+    write_user_config(home, {'heavy_run_mode': 'slots', 'cpu_slots': BUDGET, 'ram_margin_gb': 100000})
+    code, _out, err = run_cli('--wait-max', '0', '--cpu', '1')
+    assert 'ram_margin_gb' in err and 'above the total RAM' in err, f'MARGIN NOT CLAMPED: {err.strip()[-200:]}'
+    assert code == 75, err  # the clamped margin (the whole RAM) still cannot be met: the run waits, never crashes
+
+
+WRITER = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import orion_run
+for i in range(int(sys.argv[3])):
+    orion_run.write_telemetry({'writer': sys.argv[2], 'i': i, 'pad': 'x' * 300})
+"""
+
+
+def test_m5_concurrent_telemetry_rows_are_whole(home, tmp_path):
+    writers, rows_each = 6, 150
+    procs = [subprocess.Popen([PYTHON, '-I', '-c', WRITER, str(HOOKS), str(n), str(rows_each)], env=dict(os.environ))
+             for n in range(writers)]
+    for proc in procs:
+        assert proc.wait(timeout=60) == 0
+    path = Path(home) / '.claude' / 'state' / 'orion-run.jsonl'
+    lines = path.read_bytes().split(b'\n')
+    assert lines[-1] == b''
+    good = 0
+    for line in lines[:-1]:
+        try:
+            json.loads(line)
+            good += 1
+        except ValueError:
+            pass
+    assert good == len(lines) - 1 == writers * rows_each, \
+        f'TORN OR LOST ROWS: {good} whole of {len(lines) - 1} lines, {writers * rows_each} written'
+
+
+def test_m6_reason_is_in_the_row_and_in_the_waiting_message(home, started, tmp_path):
+    code, _out, _err = run_cli('--cpu', '1', command=[PYTHON, '-c', 'pass'])
+    assert code == 0 and telemetry_rows(home)[0]['reason'] == '--cpu 1'
+    first = start(started, hold_command(tmp_path, 'a', 6), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    code, _out, err = run_cli('--wait-max', '0', '--cpu', '1')
+    assert code == 75 and 'this run needs 1 slots' in err and ': --cpu 1)' in err, err
+    first.kill()
+
+
+def test_stale_marker_of_a_killed_run_is_swept(home):
+    slots = run_locks.slots_dir()
+    slots.mkdir(parents=True, exist_ok=True)
+    marker = slots / 'held-99999.lock'
+    marker.write_text('')
+    past = time.time() - 60
+    os.utime(marker, (past, past))
+    code, _out, err = run_cli('--cpu', '1')
+    assert code == 0, err
+    assert not marker.exists()

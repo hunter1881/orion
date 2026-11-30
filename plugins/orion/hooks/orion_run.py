@@ -437,16 +437,46 @@ def telemetry_file():
     return (Path(home) if home else Path.home()) / TELEMETRY_FILE
 
 
+TELEMETRY_LOCK_S = 2.0
+
+
 def write_telemetry(row):
-    """Append one JSON line; any failure is ignored (a log must never fail or slow the run)."""
+    """Append one JSON line; any failure is ignored (a log must never fail or slow the run much).
+    Many runs end at once in slots mode (round-1 finding m5): the whole line goes in ONE os.write on an O_APPEND
+    descriptor, under a short exclusive lock on the side file `<telemetry>.lock` (Windows appends are seek + write,
+    not atomic across processes). If that lock stays busy for TELEMETRY_LOCK_S the line is written anyway."""
+    lock_fd = None
+    held = False
     try:
         path = telemetry_file()
         path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(row, separators=(',', ':')) + '\n'
-        with open(path, 'a', encoding='utf-8') as handle:
-            handle.write(line)
+        data = (json.dumps(row, separators=(',', ':')) + '\n').encode('utf-8')
+        try:
+            import run_locks
+            lock_fd = run_locks.open_lock_file(Path(str(path) + '.lock'))
+            deadline = time.monotonic() + TELEMETRY_LOCK_S
+            while not run_locks.try_exclusive(lock_fd):
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+            else:
+                held = True
+        except Exception:  # noqa: BLE001 - no lock: still write the line
+            pass
+        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_BINARY', 0), 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
     except Exception:  # noqa: BLE001 - see the docstring
         pass
+    finally:
+        if lock_fd is not None:
+            if held:
+                with contextlib.suppress(Exception):
+                    run_locks.unlock(lock_fd)
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
 
 
 # ---------------------------------------------------------------------------------------------- the two modes
@@ -495,12 +525,22 @@ def run_slots_mode(command, label, command_text, args, settings, weight, timing)
                         holder_path(lock).unlink()  # before the release, so a new holder's hint is never deleted
 
 
+def total_ram_gb():
+    """Total physical RAM in GB, or None when unknown (then nothing is clamped)."""
+    try:
+        sys.modules.setdefault('orion_run', sys.modules[__name__])  # run_admission imports orion_run
+        import run_admission
+        return run_admission.read_total_ram_gb()
+    except Exception:  # noqa: BLE001 - unknown total: no clamp
+        return None
+
+
 def load_run_settings():
     """(Settings, project config dict). Notes go to stderr once; a failure here falls back to serial, never a crash."""
     try:
         import run_slots
         home = os.environ.get(HOME_ENV)
-        settings = run_slots.load_settings(project_dir(), home=home or None)
+        settings = run_slots.load_settings(project_dir(), home=home or None, total_ram_gb=total_ram_gb())
         for note in settings.notes:
             print(note, file=sys.stderr)
         project_config = run_slots.read_json_file(Path(project_dir()) / run_slots.split_task_gate.SETTINGS)[0]
@@ -526,6 +566,10 @@ def slots_weight(command, args, settings, project_config):
                 ram = float(args.ram)
             except ValueError:
                 raise ValueError(f'--ram must be a number of GB >= 0, not {args.ram!r}') from None
+            total = total_ram_gb()
+            if total is not None and ram > total:
+                raise ValueError(f'--ram {ram:g} GB is above the total RAM of this machine ({total:.1f} GB); declare '
+                                 f'what the run really uses')
         inferred = run_slots.infer_weight(command, settings, project_config, cwd=os.getcwd())
         return run_slots.apply_overrides(inferred, cpu, ram, args.exclusive, settings), None
     except ValueError as error:
@@ -591,7 +635,8 @@ def main(argv=None):
             'mode': settings.heavy_run_mode, 'cpu': weight.cpu if weight else None,
             'ram_gb': weight.ram_gb if weight else None, 'exclusive': weight.exclusive if weight else True,
             'wait_s': round((started if started is not None else end) - timing['queued'], 3),
-            'run_s': round(end - started, 3) if started is not None else 0.0, 'exit': code})
+            'run_s': round(end - started, 3) if started is not None else 0.0, 'exit': code,
+            'reason': sanitize(weight.reason, 120) if weight else None})
     return code
 
 

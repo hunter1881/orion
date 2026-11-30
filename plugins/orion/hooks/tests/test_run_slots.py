@@ -455,5 +455,25 @@ class XdistWorkersTest(TempCase):
         self.assertTrue(w.pytest and not w.exclusive and w.cpu == 2)
 
 
+class RamMarginClampTest(TempCase):
+    """Round-1 finding m4: a ram_margin_gb above the total RAM is clamped with a note; unknown total: no clamp."""
+
+    def write_user(self, margin):
+        self.user_file.parent.mkdir(parents=True)
+        self.user_file.write_text(json.dumps({'ram_margin_gb': margin}), encoding='utf-8')
+
+    def test_above_total_is_clamped_with_one_note(self):
+        self.write_user(50)
+        s = run_slots.load_settings(self.project, home=self.home, total_ram_gb=8.0)
+        self.assertEqual(s.ram_margin_gb, 8.0)
+        self.assertEqual(sum('above the total RAM' in n for n in s.notes), 1)
+
+    def test_within_total_or_unknown_total_is_kept(self):
+        self.write_user(50)
+        self.assertEqual(run_slots.load_settings(self.project, home=self.home).ram_margin_gb, 50.0)
+        s = run_slots.load_settings(self.project, home=self.home, total_ram_gb=64.0)
+        self.assertEqual((s.ram_margin_gb, s.notes), (50.0, ()))
+
+
 if __name__ == '__main__':
     unittest.main()
