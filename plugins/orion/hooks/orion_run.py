@@ -245,6 +245,52 @@ def _open_lock(lock):
                         f'path writable, or point {LOCK_ENV} to a writable file in your profile folder.') from error
 
 
+WAIT_TICKET_TIMEOUT_S = 1.0
+
+
+class _WaitTicket:
+    """While heavy_lock waits, an exclusive ticket in the slots queue (run_locks.Ticket) makes slots-mode runs see an
+    exclusive head and stop starting new shared runs, so a stream of them cannot starve this waiter (round-1 finding
+    M1). Fail-safe: when the slots folder cannot be used the wait goes on exactly as before, with one note; a busy
+    admission lock is retried at the next poll. The ticket is dropped once the lock is taken or on any exit."""
+
+    def __init__(self, lock, label, stream, tool):
+        self.lock = Path(lock)
+        self.directory = None
+        self.info = {'exclusive': True, 'label': sanitize(label, 80), 'pid': os.getpid(), 'ram_gb': 0.0}
+        self.stream = stream
+        self.tool = tool
+        self.ticket = None
+        self.gave_up = False
+
+    def ensure(self):
+        if self.ticket is not None or self.gave_up:
+            return
+        try:
+            import run_locks
+        except ImportError as error:
+            self._give_up(error)
+            return
+        self.directory = self.lock.parent / run_locks.SLOTS_DIRNAME
+        try:
+            self.ticket = run_locks.Ticket.create(self.directory, self.info, timeout=WAIT_TICKET_TIMEOUT_S)
+        except run_locks.AdmissionTimeout:
+            pass  # another run is deciding: retry at the next poll
+        except (OSError, ValueError, run_locks.LockError) as error:
+            self._give_up(error)
+
+    def _give_up(self, error):
+        self.gave_up = True
+        print(f'{self.tool}: note: could not queue in the slots folder {self.directory} ({error}); waiting for the '
+              f'heavy-run lock without a place in the queue.', file=self.stream, flush=True)
+
+    def drop(self):
+        if self.ticket is not None:
+            with contextlib.suppress(Exception):
+                self.ticket.close()
+            self.ticket = None
+
+
 @contextlib.contextmanager
 def heavy_lock(label, command_text, wait_max_s=DEFAULT_WAIT_MAX_MIN * 60, poll_s=POLL_S, stream=None, tool='orion-run'):
     """Hold the machine-wide heavy-run lock for the body. Waits (printing the holder once to `stream`, default stderr),
@@ -255,11 +301,14 @@ def heavy_lock(label, command_text, wait_max_s=DEFAULT_WAIT_MAX_MIN * 60, poll_s
     fd = _open_lock(lock)
     deadline = time.monotonic() + wait_max_s
     told = False
+    waiting = _WaitTicket(lock, label, stream, tool)
     try:
         while not _try_lock(fd):
             if _nested(lock):
+                waiting.drop()
                 yield
                 return
+            waiting.ensure()
             info = read_holder(lock)
             if not told:
                 told = True
@@ -271,6 +320,7 @@ def heavy_lock(label, command_text, wait_max_s=DEFAULT_WAIT_MAX_MIN * 60, poll_s
                                   f'larger --wait-max, or end that process yourself if it is yours and stuck (the lock '
                                   f'frees itself when it exits; never delete the lock file).')
             time.sleep(max(0.0, min(poll_s, deadline - time.monotonic())))
+        waiting.drop()
         previous = os.environ.get(HELD_ENV)
         os.environ[HELD_ENV] = str(os.getpid())
         write_holder(lock, label, command_text)
@@ -284,6 +334,7 @@ def heavy_lock(label, command_text, wait_max_s=DEFAULT_WAIT_MAX_MIN * 60, poll_s
             with contextlib.suppress(OSError):
                 holder_path(lock).unlink()  # before the unlock, so a new holder's hint is never deleted
     finally:
+        waiting.drop()
         os.close(fd)  # releases the lock
 
 

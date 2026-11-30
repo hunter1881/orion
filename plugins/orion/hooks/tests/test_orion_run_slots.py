@@ -382,3 +382,101 @@ def test_ac9_write_telemetry_swallows_errors(monkeypatch, tmp_path):
     orion_run.write_telemetry({'a': 1})  # must not raise
     monkeypatch.setattr(orion_run, 'telemetry_file', lambda: (_ for _ in ()).throw(RuntimeError('no home')))
     orion_run.write_telemetry({'a': 1})
+
+
+# ------------------------------------------------------------------------------------------------ R1 M1: no starvation
+
+class SharedStream:
+    """A stream of overlapping 1-slot shared runs (one starts every 0.3 s and holds 1 s), so the legacy lock is always
+    held shared while it runs. Every run it started is killed at stop()."""
+
+    def __init__(self, started, tmp_path):
+        import threading
+        self.started, self.tmp_path = started, tmp_path
+        self.stop_event = threading.Event()
+        self.count = 0
+        self.thread = threading.Thread(target=self._feed, daemon=True)
+
+    def _feed(self):
+        while not self.stop_event.is_set():
+            start(self.started, [PYTHON, '-c', 'import time;time.sleep(1.0)'], '--cpu', '1', '--wait-max', '0.5')
+            self.count += 1
+            self.stop_event.wait(0.3)
+
+    def __enter__(self):
+        self.thread.start()
+        time.sleep(2.0)  # the stream is running and overlapping before the waiter arrives
+        return self
+
+    def __exit__(self, *exc):
+        self.stop_event.set()
+        self.thread.join(10)
+
+
+def serial_project(tmp_path):
+    project = tmp_path / 'serial-project'
+    (project / '.claude').mkdir(parents=True)
+    (project / '.claude' / 'orion.json').write_text(json.dumps({'heavy_run_mode': 'serial'}), encoding='utf-8')
+    return project
+
+
+def test_serial_forced_run_is_not_starved_by_a_shared_stream(home, started, tmp_path):
+    project = serial_project(tmp_path)
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(project))
+    with SharedStream(started, tmp_path):
+        began = time.monotonic()
+        code, out, err = run_cli('--wait-max', '0.1', command=[PYTHON, '-c', 'print("serial-ran")'], env=env,
+                                 cwd=str(project))
+        waited = time.monotonic() - began
+    assert code != 75, f'STARVED: the serial waiter gave up after {waited:.1f} s while shared runs kept starting'
+    assert code == 0 and 'serial-ran' in out, err
+    assert waited < 4.0, waited
+    print(f'M1: serial-forced run started after {waited:.2f} s inside a stream of shared runs')
+
+
+def test_orion_mutate_lock_path_is_not_starved_by_a_shared_stream(home, started, tmp_path, monkeypatch):
+    import orion_mutate
+    monkeypatch.setattr(orion_mutate, 'main', lambda argv=None: 0)  # the lock path only, no mutation run
+    with SharedStream(started, tmp_path):
+        began = time.monotonic()
+        code = orion_mutate.main_locked(['--base', 'HEAD', '--wait-max', '0.1'])
+        waited = time.monotonic() - began
+    assert code != 75, f'STARVED: orion-mutate gave up after {waited:.1f} s while shared runs kept starting'
+    assert code == 0 and waited < 4.0, waited
+
+
+def test_waiting_ticket_is_exclusive_and_dropped_on_timeout(home, started, tmp_path):
+    first = start(started, hold_command(tmp_path, 'a', 6), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    seen = {}
+
+    def probe():
+        with run_locks.admission(run_locks.slots_dir()):
+            seen['tickets'] = run_locks.live_tickets(run_locks.slots_dir())
+
+    import threading
+    with pytest.raises(orion_run.LockTimeout):
+        timer = threading.Timer(0.3, probe)
+        timer.start()
+        with orion_run.heavy_lock('waiter', 'cmd', wait_max_s=0.8, poll_s=0.1, stream=open(os.devnull, 'w')):
+            pass
+    timer.join()
+    assert [t.info.get('exclusive') for t in seen['tickets']] == [True]
+    assert seen['tickets'][0].info.get('label') == 'waiter'
+    assert not list(run_locks.slots_dir().glob('ticket-*.lock'))
+    first.kill()
+
+
+def test_unusable_slots_folder_keeps_the_serial_wait_with_a_note(isolated_run_home, started, tmp_path):
+    slots = run_locks.slots_dir()
+    slots.parent.mkdir(parents=True, exist_ok=True)
+    slots.write_text('not a folder', encoding='utf-8')
+    first = start(started, hold_command(tmp_path, 'a', 6))  # serial mode: the plain exclusive lock
+    wait_for(tmp_path / 'a.pid')
+    stream = __import__('io').StringIO()
+    with pytest.raises(orion_run.LockTimeout):
+        with orion_run.heavy_lock('waiter', 'cmd', wait_max_s=0.3, poll_s=0.1, stream=stream):
+            pass
+    text = stream.getvalue()
+    assert text.count('could not queue in the slots folder') == 1 and 'waiting for the heavy-run lock held by' in text
+    first.kill()
