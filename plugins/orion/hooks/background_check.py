@@ -99,12 +99,109 @@ WORD_SKIP = '"\'' + BACKSLASH + BACKTICK + ' \t'  # quote and escape syntax betw
 NAME = re.compile(r'[\w.-]+')
 SECRET_NAME = re.compile(SECRET_MARKERS, re.IGNORECASE)
 PASS_FLAG = re.compile(r'--?pass', re.IGNORECASE)  # the whole name: --pass x, -pass=x (not --passthrough)
+NAME_END_SKIP = WORD_SKIP + '])}'  # a bracket may sit between a name and its separator: os.environ['API_TOKEN']='x'
+# Secret names matched as a WHOLE name, never as a substring, so words that only contain them stay readable (passthrough,
+# bypass, compass, ping, pinned, sessions.py, cookies.txt). The name (leading dashes dropped, camelCase split) is a run
+# of words joined by - _ . and its LAST word decides. LONG words are specific enough to count after any prefix
+# (--ssl-passphrase, userCookie); SHORT words are common inside other words, so they count only as an option (--pin), as
+# a compound (DB_PIN, --pfx-pass) or when `=` or `:` follows at once (pass:x, pin=1), never as a bare word (`pass`).
+LONG_SECRET_NAME = re.compile(r'(?:passphrase|passin|passout|cookies?|jwt|signature|session[-_.]?id)$')
+_SHORT_WORDS = r'(?:pass|pw|pin|(?:otp|totp|mfa|2fa)(?:[-_.]?code)?|sid|sas|sig|psk|session|salt|seed|private|license)$'
+SHORT_SECRET_NAME = re.compile(r'(?:^|[-_.])' + _SHORT_WORDS)
+SHORT_COMPOUND = re.compile(r'[-_.]' + _SHORT_WORDS)
+ENDS_IN_PASS = re.compile(r'(?<!by)(?<!com)(?<!over)(?<!under)(?<!sur)(?<!tres)(?<!encom)pass$')  # storepass, dbpass, keypass,
+# rootpass...: a family, so any option or NAME= ending so; ordinary words (bypass, compass, overpass, surpass...) are not
+PASSWD_FILE = re.compile(r'\.?htpasswd(?:\.exe)?', re.IGNORECASE)  # htpasswd -D .htpasswd alice: names, not secrets
+CAMEL = re.compile(r'(?<=[a-z])(?=[A-Z])|(?<=[0-9])(?=[A-Z][a-z])')  # userCookie, Key1Pin; not 2FA (digit then capitals)
 AUTH_NAME = re.compile(r'auth', re.IGNORECASE)  # a header whose value starts with a scheme word (Bearer, Basic...)
 _SCHEMES = r'(?:basic|bearer|digest|negotiate|ntlm|token)'
 SCHEME = re.compile(r'[\s\x22\x27\\`]*' + _SCHEMES + r'\s+', re.IGNORECASE)
 SCHEME_WORD = re.compile(_SCHEMES, re.IGNORECASE)
-MYSQL = re.compile(r'\b(?:mysql|mariadb)\w*(?:\.exe)?\b', re.IGNORECASE)
-MYSQL_P = re.compile(r'(?:^|(?<=[\s\x22\x27\\`]))-p')  # after mysql; case-sensitive: -P is the port
+# Program-specific secret options: an option is a secret ONLY after its program, never globally (`docker run -p 8080:80`
+# and `mysql -P 3306` stay readable). (program pattern, option patterns (regex, longest first), space form `-p VALUE`,
+# glued form `-pVALUE`, only a value shaped name:secret). A program's options are looked for after its first appearance
+# in the text. A short option may be bundled with boolean flags (`curl -sSu me:x`), so its pattern allows letters first;
+# a program with a subcommand (`docker --context prod login`) allows options and their values before the subcommand.
+
+
+def _program(names: str):
+    """A program word: not the tail of a file name (`data.zip` is not `zip`), optional .exe or .cmd."""
+    return re.compile(r'(?<![\w.-])(?:' + names + r')(?:\.exe|\.cmd)?(?![\w-])', re.IGNORECASE)
+
+
+WORD_AFTER = re.compile(r'\s+(\S+)')
+
+
+class Subcommand(NamedTuple):
+    """`program [--opt [value]]... sub`. A token walk (each word is read once, so it is linear; the regex it replaces
+    backtracked exponentially on many options): a word with a leading dash is an option, and the next word is its value
+    unless the option has `=` or that word is the subcommand; any other word ends the walk."""
+    program: object
+    sub: str
+
+    def ends(self, text: str) -> list:
+        out = []
+        for m in self.program.finditer(text):
+            pos, value_next = m.end(), False
+            while True:
+                w = WORD_AFTER.match(text, pos)
+                if not w:
+                    break
+                pos = w.end()
+                core = w.group(1).strip('"\'')
+                if core.startswith('-'):
+                    value_next = '=' not in core
+                elif core.lower() == self.sub:
+                    out.append(pos)
+                    break
+                elif value_next:
+                    value_next = False
+                else:
+                    break
+        return out
+
+
+ANY_PROGRAM = re.compile(r'(?:)')  # the rule of a name that is a secret option in any tool
+OPERATOR_WORDS = {'|', '||', '&&', '&', ';'}  # a program's options end at a shell operator (a word of its own, or a word ending in ;)
+
+OPTION_RULES = (
+    (_program('sshpass'), ('-p',), True, True, False),
+    (re.compile(r'\b(?:mysql|mariadb)\w*(?:\.exe)?\b', re.IGNORECASE), ('-[ABCEGHNUVWXbfnqrstvw]*p',), False, True, False),  # -P is the port; `-p db` is a prompt and a database, so glued only
+    (_program('redis-cli'), ('-a',), True, False, False),
+    (Subcommand(_program('docker|podman'), 'login'), ('-p',), True, False, False),
+    (Subcommand(_program('az'), 'login'), ('-p',), True, False, False),
+    (_program('curl'), ('--proxy-user', '--user', '-[A-Za-z]*u'), True, True, False),
+    (_program('sqlcmd|bcp'), ('-P',), True, True, False),  # the -p of sqlcmd is statistics, not a password
+    (_program('7z[arz]?'), ('-p',), False, True, False),
+    (_program('unzip|zip'), ('-P',), True, True, False),
+    (_program('psexec(?:64)?'), ('-p',), True, False, False),
+    (_program('smbclient'), ('--user', '-U'), True, True, False),  # -U user%password
+    (ANY_PROGRAM, ('--user', '--basic', '--proxy-user'), True, False, True),  # any tool: --user me:SECRET
+)
+NET_USE = re.compile(r'\bnet(?:\.exe)?\s+use\b', re.IGNORECASE)  # net use [device] \\server\share PASSWORD [/user:x]
+TOKEN_PREFIX = re.compile(  # well-known token shapes; the whole run up to a blank or quote is hidden
+    r'(?<![\w-])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]{8,}'
+    r'|xapp-[A-Za-z0-9-]{8,}|sk-[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{12,}'
+    r'|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|npm_[A-Za-z0-9]{16,}|pypi-AgEI[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,}'
+    r'|AIza[A-Za-z0-9_-]{30,})[^\s\x22\x27`]*')  # Stripe pk_live_ is a public key: readable
+TELEGRAM_TOKEN = re.compile(r'(?<=/bot)\d{5,}:[A-Za-z0-9_-]{8,}')  # api.telegram.org/bot<id>:<token>/method; the method stays readable
+WEBHOOK_URL = re.compile(  # https://hooks.example.com/... or .../hooks|webhook(s)|services/...: token-like path segments are hidden
+    r'(?://hooks\.[^\s\x22\x27/]*|/(?:hooks|webhooks?|services)(?=/))((?:/[^\s\x22\x27/?#]*)+)')
+WEBHOOK_KNOWN = re.compile(  # hosts whose path is a secret by design: every segment of 12 or more characters is hidden
+    r'//(?:hooks\.slack\.com|(?:[^\s\x22\x27/]*\.)?webhook\.office\.com|outlook\.office(?:365)?\.com/webhook\w*'
+    r'|(?:ptb\.|canary\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks)((?:/[^\s\x22\x27/?#]*)+)', re.IGNORECASE)
+WEBHOOK_SEGMENT = re.compile(r'(?<=/)[\w-]{12,}(?=[/?#\s\x22\x27]|$)')
+WEBHOOK_KNOWN_SEGMENT = re.compile(r'(?<=/)[^/?#\s\x22\x27]{12,}')
+
+
+def token_like(segment: str) -> bool:
+    """A generic webhook path segment is a token when it mixes digits and letters, or upper and lower case (a readable
+    word such as `customer-management` or `pre-commit-config-example` is not)."""
+    letters = any(c.isalpha() for c in segment)
+    return (letters and any(c.isdigit() for c in segment)) or (any(c.isupper() for c in segment)
+                                                              and any(c.islower() for c in segment))
+
+
 MAX_NEXT_WORDS = 3  # a space form may skip a lone '=' or ':' word and a scheme word before its value
 REDACT_URL_USER = re.compile(r'(\w+://)[^/\s@]+@')
 REDACT_URL_QUERY = re.compile(r'([?&][^=&\s]+)=[^&\s\x22\x27]*')
@@ -178,6 +275,50 @@ def unicode_string_at(raw: bytes, base: int, ptr_size: int = 8) -> Optional[str]
     return None
 
 
+def windows_owner_sid(pid: int) -> Optional[bytes]:
+    """The owner (TokenUser SID, as bytes) of a process, or None when it cannot be verified (no access, process gone, any
+    error). OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) is enough for OpenProcessToken, and TOKEN_QUERY for TokenUser:
+    https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocesstoken
+    https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-gettokeninformation
+    Two SIDs are equal when their bytes are (what EqualSid compares: revision, sub-authority count, authority, values)."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    adv = ctypes.WinDLL('advapi32', use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                        ctypes.POINTER(wintypes.DWORD)]
+    adv.GetLengthSid.restype = wintypes.DWORD
+    adv.GetLengthSid.argtypes = [ctypes.c_void_p]
+    try:
+        process = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not process:
+            return None
+        try:
+            token = wintypes.HANDLE()
+            if not adv.OpenProcessToken(process, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+                return None
+            try:
+                buf = ctypes.create_string_buffer(512)  # TOKEN_USER: a pointer to the SID, which follows in the buffer
+                size = wintypes.DWORD(0)
+                if not adv.GetTokenInformation(token, 1, buf, len(buf), ctypes.byref(size)):  # 1 = TokenUser
+                    return None
+                psid = ctypes.c_void_p.from_buffer(buf).value
+                if not psid:
+                    return None
+                return ctypes.string_at(psid, adv.GetLengthSid(psid))
+            finally:
+                k32.CloseHandle(token)
+        finally:
+            k32.CloseHandle(process)
+    except Exception:  # unverifiable means skipped
+        return None
+
+
 def windows_processes() -> list:
     import ctypes
     from ctypes import wintypes
@@ -238,9 +379,10 @@ def windows_processes() -> list:
     finally:
         k32.CloseHandle(snap)
     details = {}
+    me = windows_owner_sid(os.getpid())  # POSIX filters by uid; here only the current user's processes are read
     for pid, ppid, name in entries:
-        if name in DETAIL_NAMES or name.startswith('python'):
-            details[pid] = detail(pid)
+        if (name in DETAIL_NAMES or name.startswith('python')) and me is not None and windows_owner_sid(pid) == me:
+            details[pid] = detail(pid)  # another owner, or an owner that cannot be verified: no command line is read
     # The creation time of each candidate's parent (one GetProcessTimes each): a parent PID that now belongs to a newer
     # process is a reused PID, so the real parent is gone, even when that newer process is not one we read otherwise.
     parent_ages = {}
@@ -527,7 +669,7 @@ def _name_mask(text: str, ws: list, j: int, ne: int, auth: bool) -> list:
     """Mask for one secret name that ends at ne inside word ws[j]."""
     w = ws[j]
     f, last_space = ne, -1
-    while f < w.end and text[f] in WORD_SKIP:
+    while f < w.end and text[f] in NAME_END_SKIP:
         if text[f].isspace():
             last_space = f
         f += 1
@@ -553,7 +695,99 @@ def _name_mask(text: str, ws: list, j: int, ne: int, auth: bool) -> list:
     return _next_value(text, ws, j, auth)
 
 
-def _reading_masks(text: str, d: Dialect, names: list, dash_p: list) -> list:
+def is_secret_name(name: str, following: str = '') -> bool:
+    """True when the whole name, by its last word, is a secret name that SECRET_MARKERS does not cover (see
+    LONG_SECRET_NAME and SHORT_SECRET_NAME). following: the first character after the name, past quotes, brackets and blanks."""
+    bare = name.lstrip('-')
+    words_ = CAMEL.sub('-', bare).lower()
+    if LONG_SECRET_NAME.search(words_):
+        return True
+    if ENDS_IN_PASS.search(words_) and (len(bare) < len(name) or following in ('=', ':')):
+        return True  # --storepass x, --dbpass x, KEYPASS=x (a bare word such as `bypass` stays readable)
+    if not SHORT_SECRET_NAME.search(words_):
+        return False
+    return len(bare) < len(name) or bool(SHORT_COMPOUND.search(words_)) or following in ('=', ':')
+
+
+def _option_pattern(options: tuple, glued: bool):
+    """An option pattern after a blank, a quote or an escape (not inside another word); without the glued form it must
+    be followed by a blank, a quote, `=` or the end."""
+    before = r'(?:^|(?<=[\s\x22\x27\\`]))'
+    names_ = '|'.join(options)
+    return re.compile(before + '(?:' + names_ + ')' + ('' if glued else r'(?=[\s\x22\x27=]|$)'))
+
+
+def _option_masks(text: str, ws: list, starts: list, p: int, e: int, spaced: bool, glued: bool, colon: bool) -> list:
+    """Mask for the value of a program option whose name spans text[p:e]: `--opt=VALUE`, `-pVALUE`, the next word (`-p
+    VALUE`), or inside a quoted nested command the next blank-free run."""
+    j = bisect.bisect_right(starts, p) - 1
+    if j < 0 or p >= ws[j].end:
+        return []
+    end, _ = _value_end(ws[j], e)
+    found = []
+    if e < end and text[e] == '=':
+        found = [(e + 1, end)] if e + 1 < end else []
+    elif not _has_content(text, e, end):  # a lone option: the next word
+        found = _next_value(text, ws, j, False) if spaced else []
+    elif spaced and text[e].isspace():  # inside a quoted nested command: the next blank-free run
+        v = e
+        while v < end and text[v].isspace():
+            v += 1
+        k = v
+        while k < end and not text[k].isspace():
+            k += 1
+        found = [(v, k)] if v < k else []
+    elif glued:
+        found = [(e, end)]
+    return [(a, b) for a, b in found if not colon or 0 < text.find(':', a, b) < b - 1]
+
+
+def _net_use_masks(text: str, ws: list, after: int) -> list:
+    """`net use [device:] UNC-path PASSWORD [/user:x] [/persistent:no]`: after the UNC path (a leading backslash), the
+    first word that is not a /switch, wherever it stands; a shell operator ends the command."""
+    cores = [(w, text[w.start:w.end].strip(chr(34) + chr(39))) for w in ws if w.start >= after]
+    for i, (_, core) in enumerate(cores):
+        if core.startswith(BACKSLASH):  # a UNC path; one backslash too, as logs and probes often drop one
+            for w, rest in cores[i + 1:]:
+                if not rest or rest[0] in '/-':
+                    continue
+                if rest in ('&', '&&', '|', '||', ';'):
+                    return []
+                return [(w.start, w.end)]
+            return []
+    return []
+
+
+HTPASSWD = re.compile(r'\bhtpasswd(?:\.exe)?\b', re.IGNORECASE)  # htpasswd -b [file] user PASSWORD
+
+
+def _htpasswd_masks(text: str, ws: list, after: int) -> list:
+    """With a `-b` flag the password is on the command line: the third word that is not a flag (the second with `-n`,
+    which has no file)."""
+    rest = [(w, text[w.start:w.end].strip(chr(34) + chr(39))) for w in ws if w.start >= after]
+    flags = ''.join(core for _, core in rest if core.startswith('-') and not core.startswith('--'))
+    if 'b' not in flags:
+        return []
+    positional = [w for w, core in rest if core and core[0] != '-']
+    index = 1 if 'n' in flags else 2
+    return [(positional[index].start, positional[index].end)] if len(positional) > index else []
+
+
+def _operator_breaks(text: str, ws: list) -> list:
+    """Positions where a shell operator ends a command in this reading: the start of a lone `|`, `||`, `&&`, `&` or `;`
+    word, the end of a word that ends in `;`. Quote-aware, because it works on the words of the dialect."""
+    breaks = []
+    for w in ws:
+        core = text[w.start:w.end]
+        if core in OPERATOR_WORDS:
+            breaks.append(w.start)
+        elif core.endswith(';'):
+            breaks.append(w.end)
+    return breaks
+
+
+def _reading_masks(text: str, d: Dialect, names: list, rules: list, net_after: Optional[int],
+                   htpasswd_after: Optional[int] = None) -> list:
     ws = words(text, d)
     starts = [w.start for w in ws]
     masks = []
@@ -561,12 +795,20 @@ def _reading_masks(text: str, d: Dialect, names: list, dash_p: list) -> list:
         j = bisect.bisect_right(starts, ns) - 1
         if j >= 0 and ns < ws[j].end:
             masks += _name_mask(text, ws, j, ne, auth)
-    for p in dash_p:  # mysql -pVALUE: the rest of the word
-        j = bisect.bisect_right(starts, p) - 1
-        if j >= 0 and p < ws[j].end:
-            end, _ = _value_end(ws[j], p + 2)
-            if p + 2 < end:
-                masks.append((p + 2, end))
+    breaks = _operator_breaks(text, ws)
+    seen = set()
+    for idx, after, pattern, spaced, glued, colon, bounded in rules:
+        k = bisect.bisect_left(breaks, after) if bounded else len(breaks)
+        limit = breaks[k] if k < len(breaks) else len(text)
+        if (idx, limit) in seen:  # an earlier occurrence of the program in the same command already covers this one
+            continue
+        seen.add((idx, limit))
+        masks += [mask for m in pattern.finditer(text, after, limit)
+                  for mask in _option_masks(text, ws, starts, m.start(), m.end(), spaced, glued, colon)]
+    if net_after is not None:
+        masks += _net_use_masks(text, ws, net_after)
+    if htpasswd_after is not None:
+        masks += _htpasswd_masks(text, ws, htpasswd_after)
     return masks
 
 
@@ -587,13 +829,30 @@ def redact(text: str) -> str:
     Masks are whole shell words (see DIALECTS): after `name=` or `name:` the rest of the word; after a name in space
     form the whole next word; after a name followed by a space inside a quoted argument the rest of that argument."""
     names = [(m.start(), m.end(), bool(AUTH_NAME.search(m.group()))) for m in NAME.finditer(text)
-             if SECRET_NAME.search(m.group()) or PASS_FLAG.fullmatch(m.group())]
-    first_mysql = MYSQL.search(text)
-    dash_p = [m.start() for m in MYSQL_P.finditer(text, first_mysql.end())] if first_mysql else []
+             if not PASSWD_FILE.fullmatch(m.group())
+             and (SECRET_NAME.search(m.group()) or PASS_FLAG.fullmatch(m.group())
+                  or is_secret_name(m.group(), text[m.end():m.end() + 8].lstrip(NAME_END_SKIP)[:1]))]
+    rules = []
+    for idx, (program, options, spaced, glued, colon) in enumerate(OPTION_RULES):
+        pattern = _option_pattern(options, glued)
+        if program is ANY_PROGRAM:
+            rules.append((idx, 0, pattern, spaced, glued, colon, False))
+        else:
+            ends = program.ends(text) if isinstance(program, Subcommand) else [m.end() for m in program.finditer(text)]
+            rules += [(idx, end, pattern, spaced, glued, colon, True) for end in ends]
+    net = NET_USE.search(text)
+    htpasswd = HTPASSWD.search(text)
     masks = [(m.end(1), m.end() - 1) for m in REDACT_URL_USER.finditer(text)]
     masks += [(m.end(1) + 1, m.end()) for m in REDACT_URL_QUERY.finditer(text)]
+    masks += [(m.start(), m.end()) for m in TOKEN_PREFIX.finditer(text)]
+    masks += [(m.start(), m.end()) for m in TELEGRAM_TOKEN.finditer(text)]
+    for hook in WEBHOOK_URL.finditer(text):
+        masks += [(hook.start(1) + t.start(), hook.start(1) + t.end()) for t in WEBHOOK_SEGMENT.finditer(hook.group(1))
+                  if token_like(t.group())]
+    for hook in WEBHOOK_KNOWN.finditer(text):
+        masks += [(hook.start(1) + t.start(), hook.start(1) + t.end()) for t in WEBHOOK_KNOWN_SEGMENT.finditer(hook.group(1))]
     for d in DIALECTS:
-        masks += _reading_masks(text, d, names, dash_p)
+        masks += _reading_masks(text, d, names, rules, net.end() if net else None, htpasswd.end() if htpasswd else None)
     out, pos = [], 0
     for a, b in _merge(masks):
         out.append(text[pos:a])

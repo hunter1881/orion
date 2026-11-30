@@ -7,13 +7,18 @@ impossible to do by accident.
 
 What it denies (JSON with permissionDecision "deny", exit 0; the reason carries the exact replacement):
   G1  a test runner or a project heavy command in command position of any segment, not through orion-run. Runners:
-      pytest (also `python -m pytest`, `uv run pytest`, `poetry run`, ...), `dotnet test`, vitest, jest, karma,
-      `npm|pnpm|yarn test` (and `run test*`), `ng test`, `playwright test`, stryker (also `dotnet stryker`), reached
-      through npx / pnpm exec / uvx / yarn workspace / xargs / env assignments / time / cd x && ...
+      pytest (also `python -m pytest`, `uv run [--] pytest`, `poetry run`, ...), `python -m unittest` (also `python -Im pytest`: a cluster of flags ending in `m`), tox, nox, `hatch test`,
+      `deno test`, `npm it` / `npm install-test`,
+      `coverage run -m <runner>`, `dotnet test`, vitest, jest, karma, `npm|pnpm|yarn test` (and `run test*`),
+      `yarn|pnpm|bun <runner>` (`yarn jest`, `pnpm vitest run`), `ng test`, `playwright test`, stryker (also
+      `dotnet stryker`), reached through npx / pnpm exec / uvx / yarn workspace / xargs / env assignments / time /
+      cd x && ... ; in PowerShell also after `$x = ` and inside script blocks (`Measure-Command { ... }`, try/catch/finally,
+      `& { ... }`, `ForEach-Object { ... }`), because `{` and `}` split segments there.
       The reason repeats the whole command with `orion-run -- ` inserted at the program word of each launching segment
       (env assignments, `cd` and pipes stay as they were).
-  G4  for the `software-engineer` agent: a full suite (a runner with no test target, or a path listed in `heavy_tests`),
-      even through orion-run: the orchestrator runs those. A positional argument counts as a test target only when it
+  G4  for the `software-engineer` agent: a full suite (a runner with no test target, or a path listed in `heavy_tests`;
+      tox and nox always count as full), even through orion-run, with any of its options (the wrapped command is
+      everything after the first `--`): the orchestrator runs those. A positional argument counts as a test target only when it
       looks like one (a path separator, `.py`, `::`, a project, solution or test-file extension, a test folder or file
       name, or an existing path relative to the hook's cwd); for vitest, jest and playwright any positional is a file
       filter. Options known to take a value (split_task_gate.VALUED_OPTION) never make their value a target, and
@@ -32,7 +37,12 @@ Configuration (.claude/orion.json in CLAUDE_PROJECT_DIR or cwd):
 Limits (documented, not hidden): the command is split into segments by a small tokenizer (quotes, && || ; | & newline,
 parentheses, backticks, comments, heredocs, "$(...)" substitutions; for PowerShell the backtick is an escape and a
 backtick at the end of a line continues it). A launch nested in `bash -c "..."`, `pwsh -Command "..."`, `eval`, a
-variable program or an alias is NOT seen. The aim is to stop an agent's mistake, not a person working around it.
+variable program or an alias is NOT seen; neither is `$x=cmd` written without a space, and a PowerShell script block
+written as a bare argument of a mention (`Write-Host {pytest}`) is read as code. A PowerShell word followed by a separate
+`=` (`jest = '^29'` inside `@{ ... }`) is a hashtable entry or assignment, never a launch. Not seen, on purpose (cover
+project commands with `heavy_commands`): make, just, Invoke-Expression / iex, `$x =pytest`, `[string]$x = pytest`,
+`$a, $b = pytest`, `${x} = pytest`, `pwsh -Command "..."`, `cmd /c ...`. tox -l / -a, tox list|l|config|c and nox -l / --list-sessions only list (read before the first `--` only:
+`tox -e py311 -- -l` is a real run). `hatch run test[:x]` and `deno task test[:x]` count as test scripts. The aim is to stop an agent's mistake, not a person working around it.
 
 Fail open: malformed input, an unreadable config or any internal error exits 0 with no output, like the other gates.
 Python 3.9+, standard library only.
@@ -50,8 +60,8 @@ import split_task_gate  # noqa: E402  (config location, heavy_tests and the full
 GATED_TOOLS = {'Bash', 'PowerShell'}
 WORKER = 'software-engineer'
 ORION_RUN = 'orion-run'
-RUN_OPTIONS_WITH_VALUE = {'--label', '--wait-max'}
-SAFE_FLAGS = {'--collect-only', '--co', '--version', '--help', '-h', '--list-tests', '--fixtures', '--markers'}
+SAFE_FLAGS = {'--collect-only', '--co', '--version', '--help', '-h', '--list-tests', '--fixtures', '--markers', '--list',
+              '--listenvs', '--listenvs-all'}
 ENV_ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 PYTHON = re.compile(r'^(?:python|pythonw|py|pypy)\d*(?:\.\d+)*$')
 DURATION = re.compile(r'^\d+(?:\.\d+)?[smhd]?$')
@@ -66,11 +76,21 @@ TARGET_SUFFIXES = ('.py', '.csproj', '.fsproj', '.vbproj', '.sln', '.slnx', '.sl
                    '.mjs', '.cjs', '.mts', '.cts')
 TARGET_NAMES = {'.', '..', '...', 'test', 'tests', '__tests__', 'spec', 'specs', 'e2e'}
 TARGET_NAME = re.compile(r'^test_|_tests?$|[.-]tests?$', re.I)
-PATTERN_RUNNERS = {'vitest', 'jest', 'playwright test'}  # their positionals are file filters
+PATTERN_RUNNERS = {'vitest', 'jest', 'playwright test', 'unittest'}  # their positionals are file filters
+ALWAYS_FULL_RUNNERS = {'tox', 'nox'}  # an environment or session runs the whole suite: kept conservative for workers
 REPLACEMENT_MAX = 2000
-RUNNERS = {'pytest', 'py.test', 'vitest', 'jest', 'karma', 'stryker', 'dotnet-stryker'}
-RUN_SUBCOMMANDS = {'vitest': {'run', 'watch'}, 'karma': {'start'}, 'stryker': {'run'}, 'dotnet-stryker': {'run'}}
-MODULE_RUNNERS = {'pytest'}
+RUNNERS = {'pytest', 'py.test', 'vitest', 'jest', 'karma', 'stryker', 'dotnet-stryker', 'tox', 'nox'}
+RUN_SUBCOMMANDS = {'vitest': {'run', 'watch'}, 'karma': {'start'}, 'stryker': {'run'}, 'dotnet-stryker': {'run'},
+                   'unittest': {'discover'}}
+MODULE_RUNNERS = {'pytest', 'unittest', 'tox', 'nox'}
+DIRECT_BINARIES = RUNNERS | {'playwright', 'ng'}  # `yarn jest`, `pnpm vitest run`, `bun vitest`: the package binary by name
+COVERAGE_VALUED = {'--rcfile', '--include', '--omit', '--source', '--data-file', '--context', '--debug', '--concurrency'}
+INFO_FLAGS_BY_RUNNER = {'tox': {'-l', '-a'}, 'nox': {'-l', '--list-sessions'}}  # never `-l` globally: pytest -l is --showlocals
+INFO_SUBCOMMANDS = {'tox': {'list', 'l', 'config', 'c'}}  # tox 4 subcommands that only print
+TEST_ALIASES = {'test', 't', 'tst', 'it', 'cit', 'install-test', 'install-ci-test'}  # npm test, npm it, npm install-test
+PYTHON_MODULE_FLAG = re.compile(r'^-([BbdEiIOPqRsSuvx]*)m(.*)$')  # -m, -mpytest, -Im, -Impytest (flags without a value)
+PS_ASSIGN_OPERATORS = {'=', '+=', '-=', '*=', '/=', '%=', '??='}
+PS_ASSIGN_WORD = re.compile(r'^\$[\w:.]+(?:[+\-*/%]|\?\?)?=$')
 PACKAGE_MANAGERS = {'npm', 'pnpm', 'yarn', 'bun'}
 EXEC_WRAPPERS = {'npx', 'bunx', 'pnpx', 'uvx'}
 RUN_WRAPPERS = {'uv', 'poetry', 'pdm', 'hatch', 'pipenv', 'pipx', 'rye'}
@@ -219,7 +239,7 @@ def split_segments(cmd: str, powershell: bool = False) -> list:
             end_segment()
             i = skip_heredoc_bodies(cmd, i + 1, heredocs)
             continue
-        if c in ';|`()':
+        if c in ';|`()' or (powershell and c in '{}'):  # a PowerShell script block holds commands of its own
             end_token(i)
             end_segment()
             i += 1
@@ -288,6 +308,10 @@ def command_position(words: list) -> int:
         w, lw = words[i], base_name(words[i])
         if ENV_ASSIGN.match(w):
             i += 1
+        elif PS_ASSIGN_WORD.match(w):  # PowerShell `$out=` before the command
+            i += 1
+        elif w.startswith('$') and i + 1 < len(words) and words[i + 1] in PS_ASSIGN_OPERATORS:  # `$out = command`
+            i += 2
         elif lw in FLOW:
             i += 1
         elif lw in ('env', 'sudo'):
@@ -321,16 +345,8 @@ def resolve(words: list):
     if not words:
         return None
     prog, rest = base_name(words[0]), words[1:]
-    if prog == ORION_RUN:
-        i = 0
-        while i < len(rest) and rest[i] != '--':
-            if rest[i] in RUN_OPTIONS_WITH_VALUE:
-                i += 2
-            elif rest[i].startswith('--label=') or rest[i].startswith('--wait-max='):
-                i += 1
-            else:
-                break
-        inner = rest[i + 1:] if i < len(rest) and rest[i] == '--' else rest[i:]
+    if prog == ORION_RUN:  # the wrapped command is everything after the first `--`, as orion_run.split_command reads it
+        inner = rest[rest.index('--') + 1:] if '--' in rest else []
         return Launch(ORION_RUN, [], through=True, inner_words=inner[command_position(inner):])
     if prog in RUNNERS:
         return runner(prog, rest)
@@ -338,14 +354,26 @@ def resolve(words: list):
         k = 0
         while k < len(rest):
             w = rest[k]
-            if w == '-m' and k + 1 < len(rest):
-                return runner(rest[k + 1], rest[k + 2:]) if rest[k + 1] in MODULE_RUNNERS else None
-            if w.startswith('-m') and len(w) > 2 and not w.startswith('--'):
-                return runner(w[2:], rest[k + 1:]) if w[2:] in MODULE_RUNNERS else None
+            flag = PYTHON_MODULE_FLAG.match(w)
+            if flag and flag.group(2):
+                return module_runner(flag.group(2), rest[k + 1:])
+            if flag and k + 1 < len(rest):
+                return module_runner(rest[k + 1], rest[k + 2:])
             if w in ('-c', '-') or not w.startswith('-'):
                 return None
             k += 2 if w in ('-X', '-W') else 1
         return None
+    if prog == 'coverage':
+        return coverage_run(rest)
+    if prog in ('hatch', 'deno'):
+        i = skip_options(rest, 0)
+        if rest[i:i + 1] == ['test']:
+            return runner(prog + ' test', rest[i + 1:])
+        script = {'hatch': 'run', 'deno': 'task'}[prog]  # hatch run test[:env], deno task test: a script named test*
+        if rest[i:i + 1] == [script] and i + 1 < len(rest) and is_test_script(rest[i + 1]):
+            return runner('%s %s %s' % (prog, script, rest[i + 1]), rest[i + 2:])
+        if prog == 'deno':
+            return None
     if prog == 'playwright':
         i = skip_options(rest, 0)
         return runner('playwright test', rest[i + 1:]) if rest[i:i + 1] == ['test'] else None
@@ -369,13 +397,37 @@ def resolve(words: list):
             i += 1
         if rest[i:i + 1] == ['run']:
             i = skip_options(rest, i + 1, VALUED_WRAPPER_OPTIONS)
+            i += 1 if rest[i:i + 1] == ['--'] else 0  # uv run -- pytest
             return resolve(rest[i:]) if i < len(rest) else None
+    return None
+
+
+def module_runner(name: str, args: list):
+    """Launch for `python -m <name> <args>` when the module is a test runner (or coverage wrapping one), else None."""
+    if name == 'coverage':
+        return coverage_run(args)
+    return runner(name, args) if name in MODULE_RUNNERS else None
+
+
+def coverage_run(args: list):
+    """`coverage [options] run [options] -m <runner> ...` (also --module); `coverage run script.py` is not a runner."""
+    i = skip_options(args, 0, COVERAGE_VALUED)
+    if args[i:i + 1] != ['run']:
+        return None
+    i += 1
+    while i < len(args) and args[i].startswith('-') and args[i] != '--':
+        if args[i] in ('-m', '--module'):
+            return module_runner(args[i + 1], args[i + 2:]) if i + 1 < len(args) else None
+        i += 2 if args[i] in COVERAGE_VALUED else 1
     return None
 
 
 def runner(name: str, args: list, subcommands=None):
     """A Launch unless the arguments only ask for information (--collect-only, --version, --help ...)."""
-    if any(a in SAFE_FLAGS for a in args):
+    own = args[:args.index('--')] if '--' in args else args  # after `--` the flags belong to the wrapped test runner
+    if any(a in SAFE_FLAGS for a in args) or any(a in INFO_FLAGS_BY_RUNNER.get(name, ()) for a in own):
+        return None
+    if args and args[0] in INFO_SUBCOMMANDS.get(name, ()):
         return None
     subs = subcommands if subcommands is not None else RUN_SUBCOMMANDS.get(name, ())
     if args and args[0] in subs:
@@ -399,12 +451,16 @@ def package_manager(prog: str, rest: list):
         return resolve(tail[j:]) if j < len(tail) else None
     if word == 'workspace' and prog == 'yarn':  # yarn workspace <name> <command>
         return package_manager(prog, tail[1:]) if len(tail) > 1 else None
-    if word in ('test', 't', 'tst') or (prog in ('pnpm', 'yarn') and is_test_script(word)):
-        return runner(prog + ' ' + word, tail)
+    if word in TEST_ALIASES or (prog in ('pnpm', 'yarn') and is_test_script(word)):
+        return runner(prog + ' ' + ('test' if word in TEST_ALIASES else word), tail)
     if word in ('run', 'run-script') and tail:
         j = skip_options(tail, 0, VALUED_WRAPPER_OPTIONS)
         if j < len(tail) and is_test_script(tail[j]):
             return runner('%s run %s' % (prog, tail[j]), tail[j + 1:])
+        if j < len(tail) and base_name(tail[j]) in DIRECT_BINARIES:  # npm run vitest, yarn run jest
+            return resolve(tail[j:])
+    if prog in ('pnpm', 'yarn', 'bun') and base_name(word) in DIRECT_BINARIES:  # yarn jest, pnpm vitest run
+        return resolve(rest[i:])
     return None
 
 
@@ -450,6 +506,8 @@ def looks_like_target(word: str, cwd) -> bool:
 def is_full_suite(launch: Launch, fragments: list, cwd=None) -> bool:
     """A run with no test target (see looks_like_target), with only `.`, a top-level tests folder or a solution as targets,
     or with a path listed in heavy_tests. A filter option (-k, --filter, --lf ...) makes it a narrow run."""
+    if launch.name in ALWAYS_FULL_RUNNERS:
+        return True
     for arg in launch.args:
         normal = arg.replace('\\', '/').lower()
         if any(f.replace('\\', '/').lower() in normal for f in fragments):
@@ -497,6 +555,10 @@ def inspect(command: str, patterns: list, fragments: list, worker: bool, cwd=Non
         i = command_position(words)
         if i >= len(words):
             continue
+        if i and tokens[i].quoted and (PS_ASSIGN_WORD.match(words[i - 1]) or words[i - 1] in PS_ASSIGN_OPERATORS):
+            continue  # `$x = "pytest"` assigns a string, it does not run it
+        if powershell and i + 1 < len(words) and words[i + 1] in PS_ASSIGN_OPERATORS:
+            continue  # `jest = '^29'` inside `@{ ... }` is a hashtable entry, not a launch
         launch, heavy = evaluate(words[i:], patterns)
         text = ' '.join(command[tokens[i].start:tokens[-1].end].split())[:SEGMENT_TEXT_MAX]
         if launch is not None and launch.through:  # compliant, except a worker's full suite

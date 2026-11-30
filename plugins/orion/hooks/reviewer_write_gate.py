@@ -10,9 +10,14 @@ Allowed folders per agent (relative to a root):
 Other agents and the main session pass untouched (the hook keys on `agent_type`, with or without the `orion:` prefix).
 Plugin agents cannot carry their own hooks, so this lives in the plugin's hooks.json.
 
+Target: ONE absolute path. Claude Code documents `file_path` as always absolute (https://code.claude.com/docs/en/hooks,
+PreToolUse input, checked 2026-11-30); a relative one is resolved against the event `cwd` only, never against two roots, and
+is denied when it cannot be pinned (drive-relative, or no `cwd` with several roots). A root that is the user's home folder
+or contains it is not trusted (cwd = home must not open `~/.cache/`).
+
 Roots: CLAUDE_PROJECT_DIR, the hook input `cwd` (it follows the session into a git worktree, CLAUDE_PROJECT_DIR does not),
 and the top of the git checkout that contains the target, if that checkout is the same repository as a root's
-(a linked worktree of the project). A target is allowed when, relative to ANY root, its real path (symlinks and junctions
+(a linked worktree of the project). A target is allowed when, relative to ANY trusted root, its real path (symlinks and junctions
 resolved) is inside an allowed folder. `..` escapes, other roots' folders and anything outside all roots are blocked.
 
 Fail closed for the restricted agents: a missing or non-string path, or no usable root, blocks.
@@ -93,19 +98,39 @@ def _allowed_rel(agent, rel, full):
     return False
 
 
-def is_allowed(agent, path, roots):
+def _pin(path, cwd, roots):
+    """The ONE absolute target the tool will act on, or None when it cannot be pinned.
+
+    Claude Code documents `file_path` as always absolute (relative and `~` spellings are expanded before hooks run), so a
+    relative path is an anomaly. It is resolved against the event `cwd`, the directory the tool uses; without a `cwd`, only
+    when exactly one root is known. A drive-relative or root-relative spelling (a drive letter without a slash, or a leading slash) depends on the current drive
+    and is refused. Never two candidates: a write allowed under the other root is not a write the tool performs there.
+    """
+    if os.path.isabs(path):
+        return _norm(path)
+    if os.path.splitdrive(path)[0] or path[:1] in ('/', chr(92)):
+        return None
+    base = cwd if isinstance(cwd, str) and cwd else (roots[0] if len(roots) == 1 else None)
+    return _norm(os.path.join(base, path)) if base and os.path.isabs(base) else None
+
+
+def _is_home_or_above(root):
+    """A root that is the user's home folder or contains it is not a project (`~/.cache` would pass for a reviewer)."""
+    home = os.path.expanduser('~')
+    return home == '~' or _rel_inside(_norm(root), _norm(home)) is not None
+
+
+def is_allowed(agent, path, roots, cwd=None):
     roots = [r for r in roots if r]
-    if not roots:
+    full = _pin(path, cwd, roots)
+    roots = [r for r in roots if not _is_home_or_above(r)]
+    if not roots or full is None:
         return False
-    candidates = []
-    for r in roots:
-        full = _norm(os.path.join(r, path))  # absolute `path` ignores the join
-        candidates.append((_norm(r), full))
+    candidates = [(_norm(r), full) for r in roots]
     top_commons = {c for c in (_common_git_dir(t) for t in {_git_top(b) for b, _ in candidates} if t) if c}
-    for _, full in list(candidates):
-        top = _git_top(full)
-        if top and _common_git_dir(top) in top_commons:
-            candidates.append((_norm(top), full))
+    top = _git_top(full)
+    if top and _common_git_dir(top) in top_commons and not _is_home_or_above(top):
+        candidates.append((_norm(top), full))
     for base, full in candidates:
         rel = _rel_inside(base, full)
         if rel is not None and _allowed_rel(agent, rel, full):
@@ -127,14 +152,21 @@ def main():
         path = ti.get('file_path') or ti.get('notebook_path')
         cwd = data.get('cwd')
         roots = [os.environ.get('CLAUDE_PROJECT_DIR'), cwd if isinstance(cwd, str) else None]
-        ok = isinstance(path, str) and bool(path) and is_allowed(agent, path, roots)
+        ok = isinstance(path, str) and bool(path) and is_allowed(agent, path, roots, cwd)
     except Exception:
         ok = False
     if ok:
         return 0
     allowed = ', '.join(ALLOWED[agent]) + (', new spec files (*.spec|*.test .ts|.js) under tests/, test/, e2e/ or __tests__/'
                                            if agent == 'qa-engineer' else '')
-    print(f'reviewer_write_gate: {agent} may write only under {allowed} (blocked: {path}). '
+    note = ''
+    try:
+        if any(_is_home_or_above(r) for r in roots if r):
+            note = ('The project root is your home folder (or contains it), which is not trusted for reviewer writes; '
+                    'start the session in a project folder. ')
+    except Exception:
+        pass
+    print(f'reviewer_write_gate: {agent} may write only under {allowed} (blocked: {path}). {note}'
           f'Report the change in your findings or ask the orchestrator to write it.', file=sys.stderr)
     return 2
 

@@ -47,6 +47,10 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # the launcher runs with -I: sibling modules are not on the path
+
+import safe_path  # noqa: E402
+
 GATED_AGENTS = {'software-engineer'}
 LINTED_AGENTS = {'software-engineer', 'architecture-reviewer'}
 SPLIT = re.compile(r'^\s*Task:\s*(\d{1,6})\s+of\s+(\d{1,6})\b', re.M)
@@ -252,7 +256,11 @@ def log_lint(project_dir: Path, agent: str, records: list) -> None:
         return
     try:
         path = project_dir / LINT_LOG
+        if not safe_path.plain_target(path, project_dir):  # a link or hard link could redirect the write: skip it
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
+        if not safe_path.plain_target(path, project_dir):  # the folder did not exist before the first check
+            return
         today = datetime.date.today().isoformat()
         with open(path, 'a', encoding='utf-8') as f:
             for rule, phrase, action in records:

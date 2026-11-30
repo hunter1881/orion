@@ -182,6 +182,79 @@ def test_gate_junction_inside_project_to_src_is_blocked(tmp_path):
     assert gate('orion:researcher', '.tmp/research/x.py', proj, proj)[0] == 2
 
 
+def test_gate_relative_path_is_pinned_to_cwd_not_to_either_root(tmp_path):
+    """Codex P4: project dir and cwd differ; `.tmp` is a real folder under the project dir but a junction out of the
+    project under the cwd. The tool acts on the cwd, so the write must be blocked (it used to pass via the project dir)."""
+    proj, cwd, outside = tmp_path / 'proj', tmp_path / 'cwd', tmp_path / 'outside'
+    (proj / '.tmp').mkdir(parents=True)
+    cwd.mkdir()
+    outside.mkdir()
+    make_link(cwd / '.tmp', outside)
+    assert gate('orion:architecture-reviewer', '.tmp/new.txt', proj, cwd)[0] == 2
+    assert not (outside / 'new.txt').exists()
+    # Same relative path, honest cwd: allowed (the pinned target is inside an allowed folder).
+    assert gate('orion:architecture-reviewer', '.tmp/new.txt', cwd, proj)[0] == 0
+
+
+@pytest.mark.parametrize('path', ['C:x.txt', '/x/.tmp/a.md', '\\x\\.tmp\\a.md'])
+def test_gate_denies_a_relative_spelling_that_cannot_be_pinned(tmp_path, path):
+    if os.name != 'nt' and path.startswith('C:'):
+        pytest.skip('drive-relative spelling is Windows only')
+    assert gate('orion:architecture-reviewer', path, tmp_path, tmp_path)[0] == 2
+
+
+@pytest.mark.parametrize('agent,rel', [('orion:architecture-reviewer', '.cache/x.py'), ('orion:researcher', '.tmp/research/x.md')])
+def test_gate_cwd_equal_to_home_is_not_a_trusted_root(tmp_path, agent, rel):
+    """Fable p5: with the session in the home folder, `~/.cache/` must not become writable."""
+    home = tmp_path / 'home'
+    home.mkdir()
+    env = {'HOME': str(home), 'USERPROFILE': str(home), 'CLAUDE_PROJECT_DIR': str(home)}
+    for target in (rel, str(home / rel)):
+        payload = {'tool_name': 'Write', 'tool_input': {'file_path': target}, 'cwd': str(home), 'agent_type': agent}
+        assert run(HOOKS / 'reviewer_write_gate.py', payload, env=env)[0] == 2
+    # A project below home keeps working.
+    proj = home / 'proj'
+    proj.mkdir()
+    payload = {'tool_name': 'Write', 'tool_input': {'file_path': rel}, 'cwd': str(proj), 'agent_type': agent}
+    assert run(HOOKS / 'reviewer_write_gate.py', payload, env={**env, 'CLAUDE_PROJECT_DIR': str(proj)})[0] == 0
+
+
+def test_gate_home_root_denial_explains_itself(tmp_path):
+    home = tmp_path / 'home'
+    home.mkdir()
+    env = {'HOME': str(home), 'USERPROFILE': str(home), 'CLAUDE_PROJECT_DIR': str(home)}
+    payload = {'tool_name': 'Write', 'tool_input': {'file_path': str(home / '.tmp' / 'a.md')}, 'cwd': str(home),
+               'agent_type': 'orion:architecture-reviewer'}
+    rc, _, err = run(HOOKS / 'reviewer_write_gate.py', payload, env=env)
+    assert rc == 2
+    assert 'project root is your home folder' in err and 'start the session in a project folder' in err
+    # An ordinary denial in a real project carries no home-folder note.
+    proj = home / 'proj'
+    proj.mkdir()
+    rc, _, err = gate('orion:architecture-reviewer', 'src/app.py', proj, proj)
+    assert rc == 2 and 'home folder' not in err
+
+
+def _gate_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('reviewer_write_gate_under_test', HOOKS / 'reviewer_write_gate.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_is_allowed_relative_path_without_cwd_needs_exactly_one_root(tmp_path):
+    mod = _gate_module()
+    one, two = tmp_path / 'one', tmp_path / 'two'
+    one.mkdir()
+    two.mkdir()
+    agent = 'architecture-reviewer'
+    assert mod.is_allowed(agent, '.tmp/a.md', [str(one)], None) is True
+    assert mod.is_allowed(agent, 'src/a.py', [str(one)], None) is False
+    assert mod.is_allowed(agent, '.tmp/a.md', [str(one), str(two)], None) is False
+    assert mod.is_allowed(agent, '.tmp/a.md', [str(one), None], None) is True  # a missing root is not a second root
+
+
 @pytest.mark.parametrize('agent', ['software-engineer', 'orion:software-engineer'])
 def test_split_gate_blocks_namespaced_and_bare(agent):
     blocked = run(HOOKS / 'split_task_gate.py', {'tool_name': 'Agent', 'tool_input': {'subagent_type': agent, 'prompt': 'do it'}})

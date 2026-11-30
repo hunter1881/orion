@@ -223,3 +223,19 @@ def test_registered_in_hooks_json_with_the_launcher_and_timeout():
     assert h['type'] == 'command' and h['timeout'] == 10 and h['onFailure'] == 'continue'
     assert h['command'] == 'cd "${CLAUDE_PLUGIN_ROOT}/hooks"; ./run-hook.cmd research_source_gate.py; exit $LASTEXITCODE'
     assert (HOOKS / 'run-hook.cmd').exists() and GATE.exists()
+
+
+# URLs that urlsplit rejects must ask, not fail open (audit finding M3) -----------------------------------------------------
+@pytest.mark.parametrize('url', [
+    'https://a／b@evil.example.net/page', 'https://x＃y@evil.example.net/', 'https://u：p@evil.example.net/',
+    'https://evil.example.net／.docs.python.org/', 'https://[evil.example.net/', 'https://evil.example.net]/',
+    'https://℀@evil.example.net/', 'https://[docs.python.org/',
+])
+def test_url_that_cannot_be_parsed_asks_and_says_so(run, url):
+    reason = ask(run(url))
+    assert 'could not be parsed' in reason and 'research_source_gate:' in reason
+
+
+def test_parse_failure_in_the_url_helper_is_a_specific_error():
+    with pytest.raises(research_source_gate.UnparsableUrl):
+        research_source_gate.url_host('https://[evil.example.net/')

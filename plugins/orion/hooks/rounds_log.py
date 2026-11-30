@@ -43,6 +43,10 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script folder; this one is the plugin's own
+
+import safe_path  # noqa: E402
+
 COLUMNS = ('date', 'stage', 'round', 'role', 'model', 'level', 'verdict', 'blocking', 'major', 'minor', 'red_green',
            'tokens', 'duration_min', 'defects_after_approval', 'note', 'agent', 'tool_uses', 'mutants')
 LOG_CANDIDATES = ('ROUNDS.csv', 'docs/ROUNDS.csv')
@@ -103,12 +107,7 @@ def role_for(agent_type) -> str:
     return ROLE_BY_TYPE.get(kind) or (kind if kind in ROLES else '')
 
 
-def _inside(path: Path, root: Path) -> bool:
-    real, base = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
-    try:
-        return os.path.commonpath([real, base]) == base
-    except ValueError:  # different drives
-        return False
+_inside = safe_path.inside
 
 
 def _checked_relative(rel: str) -> str:
@@ -135,12 +134,11 @@ def resolve_log(project_dir: Path) -> Path:
     if not _inside(log, project_dir):
         raise LogError(f'{log} resolves outside the project {project_dir} (a link or junction?); '
                        'point rounds_log at a regular file inside the project')
-    if log.exists() or log.is_symlink():
-        st = os.stat(log)
-        if not os.path.isfile(log):
-            raise LogError(f'{log} is not a regular file')
-        if st.st_nlink > 1:
-            raise LogError(f'{log} has {st.st_nlink} hard links; keep the rounds log as a single plain file')
+    defect = safe_path.file_defect(log)
+    if defect and defect[0] == 'not_regular':
+        raise LogError(f'{log} is not a regular file')
+    if defect:
+        raise LogError(f'{log} has {defect[1]} hard links; keep the rounds log as a single plain file')
     # The canonical path: the hook and the CLI share one lock file, and a rewrite through a symlink updates its
     # target instead of replacing the link.
     return Path(os.path.realpath(log))
