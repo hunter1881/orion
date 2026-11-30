@@ -159,7 +159,14 @@ def main():
         return 0
     allowed = ', '.join(ALLOWED[agent]) + (', new spec files (*.spec|*.test .ts|.js) under tests/, test/, e2e/ or __tests__/'
                                            if agent == 'qa-engineer' else '')
-    print(f'reviewer_write_gate: {agent} may write only under {allowed} (blocked: {path}). '
+    note = ''
+    try:
+        if any(_is_home_or_above(r) for r in roots if r):
+            note = ('The project root is your home folder (or contains it), which is not trusted for reviewer writes; '
+                    'start the session in a project folder. ')
+    except Exception:
+        pass
+    print(f'reviewer_write_gate: {agent} may write only under {allowed} (blocked: {path}). {note}'
           f'Report the change in your findings or ask the orchestrator to write it.', file=sys.stderr)
     return 2
 

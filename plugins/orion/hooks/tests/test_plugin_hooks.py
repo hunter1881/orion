@@ -219,6 +219,42 @@ def test_gate_cwd_equal_to_home_is_not_a_trusted_root(tmp_path, agent, rel):
     assert run(HOOKS / 'reviewer_write_gate.py', payload, env={**env, 'CLAUDE_PROJECT_DIR': str(proj)})[0] == 0
 
 
+def test_gate_home_root_denial_explains_itself(tmp_path):
+    home = tmp_path / 'home'
+    home.mkdir()
+    env = {'HOME': str(home), 'USERPROFILE': str(home), 'CLAUDE_PROJECT_DIR': str(home)}
+    payload = {'tool_name': 'Write', 'tool_input': {'file_path': str(home / '.tmp' / 'a.md')}, 'cwd': str(home),
+               'agent_type': 'orion:architecture-reviewer'}
+    rc, _, err = run(HOOKS / 'reviewer_write_gate.py', payload, env=env)
+    assert rc == 2
+    assert 'project root is your home folder' in err and 'start the session in a project folder' in err
+    # An ordinary denial in a real project carries no home-folder note.
+    proj = home / 'proj'
+    proj.mkdir()
+    rc, _, err = gate('orion:architecture-reviewer', 'src/app.py', proj, proj)
+    assert rc == 2 and 'home folder' not in err
+
+
+def _gate_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('reviewer_write_gate_under_test', HOOKS / 'reviewer_write_gate.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_is_allowed_relative_path_without_cwd_needs_exactly_one_root(tmp_path):
+    mod = _gate_module()
+    one, two = tmp_path / 'one', tmp_path / 'two'
+    one.mkdir()
+    two.mkdir()
+    agent = 'architecture-reviewer'
+    assert mod.is_allowed(agent, '.tmp/a.md', [str(one)], None) is True
+    assert mod.is_allowed(agent, 'src/a.py', [str(one)], None) is False
+    assert mod.is_allowed(agent, '.tmp/a.md', [str(one), str(two)], None) is False
+    assert mod.is_allowed(agent, '.tmp/a.md', [str(one), None], None) is True  # a missing root is not a second root
+
+
 @pytest.mark.parametrize('agent', ['software-engineer', 'orion:software-engineer'])
 def test_split_gate_blocks_namespaced_and_bare(agent):
     blocked = run(HOOKS / 'split_task_gate.py', {'tool_name': 'Agent', 'tool_input': {'subagent_type': agent, 'prompt': 'do it'}})
