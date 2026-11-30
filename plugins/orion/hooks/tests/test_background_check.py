@@ -1401,3 +1401,151 @@ def test_an_ordinary_secret_keeps_the_next_argument_readable():
                 if 'QZ' in out or '--name visible' not in out:
                     lost.append(out)
     assert not lost, lost[:3]
+
+
+# ---------------------------------------------------------------- audit round: secret-name family (Fable M4) and owner (P2)
+# Every command below is the a03 probe's (full-audit-fable) or a boundary case. The value is fictitious.
+
+M4_SECRET = 'QZhunt3r7'
+M4_FORMS = [  # (id, command with %s for the value): a secret name outside SECRET_MARKERS, or a bracket or prefix before the value
+    ('passphrase-space', 'python deploy.py --passphrase %s'),
+    ('passphrase-equals', 'python deploy.py --passphrase=%s'),
+    ('gpg-passphrase', 'gpg --batch --passphrase %s -c f'),
+    ('openssl-passin', 'openssl rsa -passin pass:%s -in k.pem'),
+    ('openssl-passout', 'openssl rsa -passout pass:%s -in k.pem'),
+    ('openssl-pass', 'openssl enc -aes256 -pass pass:%s'),
+    ('pass-prefix-alone', 'tool --opt pass:%s --next'),
+    ('sshpass-p-space', 'sshpass -p %s ssh host'),
+    ('sshpass-p-glued', 'sshpass -p%s ssh host'),
+    ('sshpass-p-quoted', 'sshpass -p "%s" ssh host'),
+    ('sshpass-nested', 'bash -c "sshpass -p %s ssh host"'),
+    ('pw', 'python run.py --pw %s'),
+    ('pin', 'python run.py --pin %s'),
+    ('pin-equals', 'python run.py --pin=%s'),
+    ('otp', 'python run.py --otp %s'),
+    ('jwt', 'python run.py --jwt %s'),
+    ('jwt-env', 'JWT=%s python run.py'),
+    ('cookie-option', 'python run.py --cookie session=%s'),
+    ('cookie-header', 'python run.py -H "Cookie: sid=%s"'),
+    ('set-cookie-header', 'curl -H "Set-Cookie: a=%s" u'),
+    ('session-id', 'python run.py --session-id %s'),
+    ('sessionid-env', 'SESSIONID=%s python run.py'),
+    ('sid', 'python run.py --sid %s'),
+    ('sas', 'python run.py --sas %s'),
+    ('signature', 'python run.py --signature %s'),
+    ('psk', 'python x.py --psk %s'),
+    ('private', 'python run.py --private %s'),
+    ('salt', 'python x.py --salt %s'),
+    ('seed', 'python x.py --seed %s'),
+    ('license', 'python x.py --license %s'),
+    ('pfx-pass', 'python x.py --pfx-pass %s'),
+    ('camel-case-pin', 'python x.py --userPin %s'),
+    ('compound-env-pin', 'DB_PIN=%s python x.py'),
+    ('dict-bracket', "python -c \"import os; os.environ['API_TOKEN']='%s'\""),
+    ('dict-bracket-spaced', "python -c \"d['pin'] = '%s'\""),
+]
+
+
+@pytest.mark.parametrize('form', [f for _, f in M4_FORMS], ids=[i for i, _ in M4_FORMS])
+def test_secret_name_family_never_shows_the_value(form):
+    out = bc._flat(form % M4_SECRET)
+    assert M4_SECRET not in out, f'SECRET SHOWN: {out}'
+    assert '***' in out
+
+
+A03_SECRET = 'hunter2SECRET'  # the a03 probe's own value contains "secret", which masks the word after it
+A03_NAMED = [  # the a03 forms that carry a secret name
+    'python deploy.py --passphrase %s', 'python deploy.py --passphrase=%s', 'gpg --batch --passphrase %s -c f',
+    'openssl rsa -passin pass:%s -in k.pem', 'sshpass -p %s ssh host', 'python run.py --pw %s', 'python run.py --pin %s',
+    'python run.py --cookie session=%s', 'python run.py --sas %s', 'python run.py --signature %s',
+    'python run.py --private %s', 'python run.py --jwt %s', 'python run.py --otp %s', 'python run.py --session-id %s',
+    'python run.py -H "Cookie: sid=%s"', "python -c \"import os; os.environ['API_TOKEN']='%s'\"", 'python x.py --salt %s',
+    'python x.py --psk %s', 'python x.py --seed %s', 'python x.py --license %s', 'python x.py --pfx-pass %s',
+]
+
+
+@pytest.mark.parametrize('form', A03_NAMED)
+def test_a03_forms_with_a_secret_name_hide_the_value(form):
+    assert A03_SECRET not in bc._flat(form % A03_SECRET), f'SECRET SHOWN: {form}'
+
+
+NOT_SECRET_NAMES = [  # words that only CONTAIN a secret word, a bare word and a different last word: stay readable
+    'python run.py --passthrough keep', 'python run.py --bypass keep', 'ping keep', 'python run.py --pinned keep',
+    'python run.py --compass keep', 'python sessions.py keep', 'python session_start.py keep', 'python test_session.py keep',
+    'python run.py --cookies.txt keep', 'python run.py cookies.txt keep', 'echo pass keep', 'python run.py pin keep',
+    'python run.py --pin-count keep', 'python run.py --sidecar keep', 'python run.py --sigma keep',
+    'python run.py --passed keep', 'python run.py --salted keep', 'python run.py --license-file keep',
+    'python run.py --opinion keep', 'python run.py --pinyin keep', 'sshpass -e ssh host', 'python run.py session keep',
+    'python run.py --seeded keep',
+]
+
+
+@pytest.mark.parametrize('cmd', NOT_SECRET_NAMES)
+def test_words_that_merely_contain_a_secret_word_stay_readable(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+@pytest.mark.parametrize('name,following,expected', [
+    ('--pin', ' ', True), ('-pin', ' ', True), ('pin', '=', True), ('pass', ':', True), ('pass', ' ', False),
+    ('pin', ' ', False), ('DB_PIN', ' ', True), ('userPin', ' ', True), ('--passphrase', ' ', True),
+    ('passphrase', ' ', True), ('ssl_passphrase', ' ', True), ('passphrases', ' ', False), ('--passthrough', ' ', False),
+    ('ping', '=', False), ('--session', ' ', True), ('session', ' ', False), ('--session-id', ' ', True),
+    ('sessions', '=', False), ('--cookie', ' ', True), ('cookies.txt', ' ', False), ('bypass', ':', False),
+])
+def test_secret_name_boundary(name, following, expected):
+    assert bc.is_secret_name(name, following) is expected
+
+
+# ---------------------------------------------------------------- P2: Windows reads only the current user's processes
+
+windows_only = pytest.mark.skipif(os.name != 'nt', reason='the Windows process reader')
+
+
+@windows_only
+def test_current_process_owner_is_verifiable():
+    sid = bc.windows_owner_sid(os.getpid())
+    assert isinstance(sid, bytes) and len(sid) >= 8 and sid[0] == 1  # SID revision 1
+
+
+@windows_only
+@pytest.mark.parametrize('pid', [0, 4, 999999])
+def test_unopenable_process_owner_is_none(pid):  # idle, the System process, a PID nobody has
+    assert bc.windows_owner_sid(pid) is None
+
+
+@windows_only
+def test_command_lines_of_another_owner_are_not_read(monkeypatch):
+    me = os.getpid()
+    monkeypatch.setattr(bc, 'windows_owner_sid', lambda pid: b'mine' if pid == me else b'other', raising=False)
+    procs = bc.windows_processes()
+    mine = next(p for p in procs if p.pid == me)
+    assert mine.cmd, 'the current process must still be read'
+    leaked = [p.pid for p in procs if p.pid != me and p.cmd is not None]
+    assert leaked == [], f'COMMAND LINE OF ANOTHER OWNER READ: {leaked[:5]}'
+
+
+@windows_only
+def test_command_lines_of_unverifiable_owners_are_not_read(monkeypatch):
+    me = os.getpid()
+    monkeypatch.setattr(bc, 'windows_owner_sid', lambda pid: b'mine' if pid == me else None, raising=False)
+    procs = bc.windows_processes()
+    assert [p.pid for p in procs if p.pid != me and p.cmd is not None] == []
+    assert next(p for p in procs if p.pid == me).cmd
+
+
+@windows_only
+def test_nothing_is_read_when_the_current_owner_is_unknown(monkeypatch):
+    monkeypatch.setattr(bc, 'windows_owner_sid', lambda pid: None, raising=False)
+    procs = bc.windows_processes()
+    assert procs and [p.pid for p in procs if p.cmd is not None] == []
+
+
+@windows_only
+def test_parent_age_is_kept_for_ancestry_when_owners_differ(monkeypatch):
+    me = os.getpid()
+    monkeypatch.setattr(bc, 'windows_owner_sid', lambda pid: b'mine' if pid == me else b'other', raising=False)
+    procs = {p.pid: p for p in bc.windows_processes()}
+    parent = procs.get(procs[me].ppid)
+    if parent is None or parent.age_s is None:
+        pytest.skip('the parent of this test run is gone or protected')
+    assert parent.cmd is None and parent.age_s > 0
