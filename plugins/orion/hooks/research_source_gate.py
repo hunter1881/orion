@@ -42,15 +42,22 @@ def normalize_host(host: str):
     return host if HOST_OK.match(host) else None
 
 
+class UnparsableUrl(ValueError):
+    """The URL cannot be split into parts safely, so its host cannot be known."""
+
+
 def url_host(url: str):
-    """The normalised host of `url`, or None when there is none."""
+    """The normalised host of `url`, or None when there is none; raises UnparsableUrl when it cannot be parsed."""
     url = CONTROL.sub('', str(url)).replace('\\', '/')
     if '://' not in url:
         url = 'https://' + url.lstrip('/')
-    parts = urlsplit(url)
-    if parts.scheme.lower() not in ('http', 'https'):
-        return None
-    return normalize_host(parts.hostname or '')
+    try:
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in ('http', 'https'):
+            return None
+        return normalize_host(parts.hostname or '')
+    except ValueError as err:  # e.g. an unbalanced bracket or a character that normalises into a delimiter
+        raise UnparsableUrl(str(err)) from None
 
 
 def read_domains(path: Path) -> list:
@@ -89,11 +96,15 @@ def main() -> int:
         tool_input = payload.get('tool_input')
         if not isinstance(tool_input, dict) or not isinstance(tool_input.get('url'), str):
             return 0
-        host = url_host(tool_input['url'])
+        try:
+            host, unparsable = url_host(tool_input['url']), False
+        except UnparsableUrl:
+            host, unparsable = None, True
         project_dir = Path(os.environ.get('CLAUDE_PROJECT_DIR') or payload.get('cwd') or '.')
         if host is not None and listed(host, read_domains(DOMAINS_FILE) + extra_domains(project_dir)):
             return 0
-        shown = host or 'no readable host in the URL'
+        shown = 'a host that could not be read (the URL could not be parsed)' if unparsable else (
+            host or 'no readable host in the URL')
         reason = ('research_source_gate: %s is not in the curated research sources (skill research). Allow it only if '
                   'the user agrees; to allow its host for good, add it to "research_domains" in .claude/orion.json.' % shown)
         print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'ask',
