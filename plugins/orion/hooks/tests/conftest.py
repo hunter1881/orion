@@ -27,3 +27,11 @@ def isolated_run_home(monkeypatch, tmp_path_factory):
     home = tmp_path_factory.mktemp('run-home')
     monkeypatch.setenv(HOME_ENV, str(home))
     return home
+
+
+@pytest.fixture(autouse=True)
+def no_inherited_pytest_settings(monkeypatch):
+    """The suite itself runs under orion-run, which in slots mode caps xdist through PYTEST_XDIST_AUTO_NUM_WORKERS; a
+    test that starts orion-run must not inherit that cap (or a caller's PYTEST_ADDOPTS) as if a user had set it."""
+    monkeypatch.delenv('PYTEST_XDIST_AUTO_NUM_WORKERS', raising=False)
+    monkeypatch.delenv('PYTEST_ADDOPTS', raising=False)
