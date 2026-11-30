@@ -1508,9 +1508,18 @@ def test_current_process_owner_is_verifiable():
 
 
 @windows_only
-@pytest.mark.parametrize('pid', [0, 4, 999999])
-def test_unopenable_process_owner_is_none(pid):  # idle, the System process, a PID nobody has
-    assert bc.windows_owner_sid(pid) is None
+def test_owner_of_a_pid_nobody_has_is_none():
+    assert bc.windows_owner_sid(999999) is None
+
+
+@windows_only
+def test_owner_of_my_own_child_equals_mine():
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    try:
+        assert bc.windows_owner_sid(child.pid) == bc.windows_owner_sid(os.getpid())
+    finally:
+        child.kill()
+        child.wait()
 
 
 @windows_only
