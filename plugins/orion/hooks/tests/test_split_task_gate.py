@@ -638,3 +638,73 @@ def test_orchestrator_note_after_the_phrase_counts_only_within_eight_words(run, 
     denied(run(TL + 'test_full_render one two three four five six seven left for orchestrator', tmp_path), 'says "test_full_render')
     # A bare "for" is not a hand-off (reviewer r1 M1): this asks the worker to run it.
     denied(run(TL + 'run test_full_render for the orchestrator', tmp_path), 'says "test_full_render')
+
+
+# The brief-lint log is written only where it really is (audit finding, Codex P3) -------------------------------------------
+DENY_PROMPT = TL + 'Run the full suite.\n'
+
+
+def _make_link(link, target):
+    try:
+        os.symlink(target, link, target_is_directory=Path(target).is_dir())
+    except (OSError, NotImplementedError):
+        if os.name != 'nt' or not Path(target).is_dir():
+            pytest.skip('cannot create symlinks here')
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True)
+
+
+def test_normal_lint_log_is_still_written(run, tmp_path):
+    denied(run(DENY_PROMPT, tmp_path), 'says "full suite')
+    assert [r['rule'] for r in log_lines(tmp_path)] == ['full_suite']
+
+
+def test_lint_log_not_written_through_a_linked_parent(run, tmp_path):
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    project = tmp_path / 'project'
+    project.mkdir()
+    _make_link(project / '.claude', outside)
+    denied(run(DENY_PROMPT, project), 'says "full suite')  # the gate decision is unchanged
+    assert list(outside.iterdir()) == []
+
+
+def test_lint_log_not_written_through_a_linked_parent_that_stays_inside_the_project(run, tmp_path):
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    _make_link(tmp_path / '.claude', elsewhere)
+    denied(run(DENY_PROMPT, tmp_path), 'says "full suite')
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_lint_log_not_written_through_a_symlinked_file(run, tmp_path):
+    project = tmp_path / 'project'
+    (project / '.claude').mkdir(parents=True)
+    victim = tmp_path / 'victim.txt'
+    victim.write_bytes(b'precious')
+    try:
+        os.symlink(victim, project / LOG)
+    except (OSError, NotImplementedError):
+        pytest.skip('cannot create symlinks here')
+    denied(run(DENY_PROMPT, project), 'says "full suite')
+    assert victim.read_bytes() == b'precious'
+
+
+def test_lint_log_not_written_to_a_symlink_that_stays_inside_the_project(run, tmp_path):
+    (tmp_path / '.claude').mkdir()
+    other = tmp_path / 'notes.txt'
+    other.write_bytes(b'precious')
+    try:
+        os.symlink(other, tmp_path / LOG)
+    except (OSError, NotImplementedError):
+        pytest.skip('cannot create symlinks here')
+    denied(run(DENY_PROMPT, tmp_path), 'says "full suite')
+    assert other.read_bytes() == b'precious'
+
+
+def test_lint_log_not_written_to_a_hardlinked_file(run, tmp_path):
+    (tmp_path / '.claude').mkdir()
+    victim = tmp_path / 'victim.txt'
+    victim.write_bytes(b'precious')
+    os.link(victim, tmp_path / LOG)
+    denied(run(DENY_PROMPT, tmp_path), 'says "full suite')
+    assert victim.read_bytes() == b'precious'
