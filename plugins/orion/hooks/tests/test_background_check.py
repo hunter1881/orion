@@ -1770,3 +1770,90 @@ def test_nested_quote_option_hides_only_its_value_and_keeps_the_closing_quote():
     assert bc.redact('bash -c "curl -u   "') == 'bash -c "curl -u   "'
     assert bc.redact('bash -c "curl -u x"') == 'bash -c "curl -u ***"'  # a one-character value is a value
     assert bc.redact('bash -c "curl -u me:%s https://h -o out"' % S) == 'bash -c "curl -u *** https://h -o out"'
+
+
+# ---- audit batch C, round 2: linear subcommand walk, code words, options end at a shell operator, htpasswd names
+@pytest.mark.parametrize('program', ['docker', 'podman', 'az'])
+@pytest.mark.parametrize('count', [40, 200])
+@pytest.mark.parametrize('shape', [' --a-b x', ' --ab', ' --x y', ' -H tcp://h:1'])
+def test_subcommand_options_walk_is_linear_when_there_is_no_subcommand(program, count, shape):
+    import time
+    cmd = program + shape * count + ' logi'
+    start = time.perf_counter()
+    out = bc.redact(cmd)
+    assert time.perf_counter() - start < 0.2, f'SLOW redact of {count} options'
+    assert 'logi' in out
+
+
+@pytest.mark.parametrize('cmd', [
+    'docker --context prod login -p %s', 'docker -H tcp://h:2375 --tlsverify login -u me -p %s',
+    'az --debug --output json login -p %s', 'docker --config=/c login -p %s',
+    'docker' + ' --o v' * 100 + ' login -p %s',
+])
+def test_subcommand_walk_still_finds_login_after_options(cmd):
+    assert 'hunt3r7' not in bc.redact(cmd % S)
+
+
+@pytest.mark.parametrize('cmd', ['docker run --rm -v /a:/b img login -p 1', 'docker --context prod run -p 8080:80 img', 'az group create -p x'])
+def test_subcommand_walk_stops_at_another_subcommand(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+@pytest.mark.parametrize('cmd', [
+    'curl -uuuuuuuuuuuuuuuu' + 'u' * 1900, 'curl ' + '-' + 'a' * 1900, 'mysql ' + '-' + 'B' * 1900,
+    'x ' + '/hooks/a1' * 250, 'x ' + '//a.a.a.a.a.a' * 150, 'x ' + '/bot12345' * 200, 'x ' + 'sk-' * 600, 'x ' + 'npm_' + 'a' * 1900,
+    'x ' + 'hf_' + 'a' * 15 + ' ' + 'hf_' + 'a' * 15, 'x ' + 'curl ' * 380, 'x ' + 'zip -P a ' * 220, 'x ' + '/x/' + 'a-' * 900,
+    'htpasswd -b ' + 'a ' * 900, 'net use \\\\s\\h ' + '/a ' * 600,
+])
+def test_hostile_inputs_for_the_added_patterns_stay_fast(cmd):
+    import time
+    start = time.perf_counter()
+    bc.redact(cmd)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_htpasswd_without_a_password_is_unchanged():
+    assert bc.redact('htpasswd -b .htpasswd user') == 'htpasswd -b .htpasswd user'
+    assert bc.redact('htpasswd -D .htpasswd alice') == 'htpasswd -D .htpasswd alice'
+    assert bc.redact('htpasswd -nb') == 'htpasswd -nb'
+    assert 'hunt3r7' not in bc.redact('htpasswd -b .htpasswd user ' + S)
+
+
+@pytest.mark.parametrize('name', ['totp-code', 'mfaCode', 'otp_code', '2fa-code', '2faCode', 'otpcode', 'db.mfa.code', 'TOTP_CODE'])
+@pytest.mark.parametrize('form', ['python x.py --%s {s} --keep', 'python x.py --%s={s} --keep', '%s={s} python x.py --keep'])
+def test_one_time_code_words_are_secret_names(name, form):
+    out = bc.redact(form.replace('{s}', S) % name)
+    assert 'hunt3r7' not in out and out.endswith('--keep'), out
+
+
+@pytest.mark.parametrize('cmd', ['python x.py --exit-code 1', 'python x.py --code-dir x', 'python x.py --country-code CR',
+                                 'python x.py --totp-length 6', 'python x.py --mfa-docs'])
+def test_other_code_words_stay_readable(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+@pytest.mark.parametrize('cmd', [
+    'curl -sS https://x | python -u script.py --out res.json', 'curl -sS https://x && python -u script.py',
+    'curl -sS https://x || python -u script.py', 'curl -sS https://x; python -u script.py', 'curl -sS https://x & python -u script.py',
+    'python unpack.py data.zip -P 8080 serve', 'unzip x.zip | mysql -P 3306', 'echo "a | b" | python -u script.py',
+    'redis-cli ping | head -a 3', 'sqlcmd -S host && ssh -P 22 host',
+])
+def test_program_options_stop_at_a_shell_operator_and_a_file_name_is_not_a_program(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+@pytest.mark.parametrize('cmd', [
+    'echo hi | curl -u me:%s https://h', 'curl a | curl -u me:%s https://h', 'curl -d "a | b" -u me:%s https://h',
+    "curl -d 'x; y' -u me:%s https://h", 'zip -P %s o.zip f | cat', 'cd d && zip -P %s o.zip f', 'a && unzip -P %s x.zip',
+    'echo hi | python x.py --user me:%s',
+])
+def test_program_options_after_or_around_an_operator_are_still_hidden(cmd):
+    assert 'hunt3r7' not in bc.redact(cmd % S)
+
+
+def test_22_options_before_a_missing_subcommand_do_not_stall_the_hook():
+    import time
+    cmd = 'docker' + ' --opt-a value' * 22 + ' logi'
+    start = time.perf_counter()
+    bc.redact(cmd)
+    assert time.perf_counter() - start < 0.2, 'SLOW redact of 22 options'

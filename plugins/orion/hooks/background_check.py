@@ -106,11 +106,12 @@ NAME_END_SKIP = WORD_SKIP + '])}'  # a bracket may sit between a name and its se
 # (--ssl-passphrase, userCookie); SHORT words are common inside other words, so they count only as an option (--pin), as
 # a compound (DB_PIN, --pfx-pass) or when `=` or `:` follows at once (pass:x, pin=1), never as a bare word (`pass`).
 LONG_SECRET_NAME = re.compile(r'(?:passphrase|passin|passout|cookies?|jwt|signature|session[-_.]?id)$')
-_SHORT_WORDS = r'(?:pass|pw|pin|otp|mfa|totp|2fa|sid|sas|sig|psk|session|salt|seed|private|license)$'
+_SHORT_WORDS = r'(?:pass|pw|pin|(?:otp|totp|mfa|2fa)(?:[-_.]?code)?|sid|sas|sig|psk|session|salt|seed|private|license)$'
 SHORT_SECRET_NAME = re.compile(r'(?:^|[-_.])' + _SHORT_WORDS)
 SHORT_COMPOUND = re.compile(r'[-_.]' + _SHORT_WORDS)
 ENDS_IN_PASS = re.compile(r'(?<!by)(?<!com)(?<!over)(?<!under)(?<!sur)(?<!tres)(?<!encom)pass$')  # storepass, dbpass, keypass,
 # rootpass...: a family, so any option or NAME= ending so; ordinary words (bypass, compass, overpass, surpass...) are not
+PASSWD_FILE = re.compile(r'\.?htpasswd(?:\.exe)?', re.IGNORECASE)  # htpasswd -D .htpasswd alice: names, not secrets
 CAMEL = re.compile(r'(?<=[a-z])(?=[A-Z])|(?<=[0-9])(?=[A-Z][a-z])')  # userCookie, Key1Pin; not 2FA (digit then capitals)
 AUTH_NAME = re.compile(r'auth', re.IGNORECASE)  # a header whose value starts with a scheme word (Bearer, Basic...)
 _SCHEMES = r'(?:basic|bearer|digest|negotiate|ntlm|token)'
@@ -123,25 +124,59 @@ SCHEME_WORD = re.compile(_SCHEMES, re.IGNORECASE)
 # a program with a subcommand (`docker --context prod login`) allows options and their values before the subcommand.
 
 
-def _subcommand(program: str, sub: str):
-    """`program [--opt [value]]... sub`: the program's own options (and their values) may precede the subcommand."""
-    opts = r'(?:\s+-{1,2}[\w-]+(?:=\S+)?(?:\s+(?!-|' + sub + r'\b)\S+)?)*'
-    return re.compile(r'\b' + program + r'(?:\.exe|\.cmd)?' + opts + r'\s+' + sub + r'\b', re.IGNORECASE)
+def _program(names: str):
+    """A program word: not the tail of a file name (`data.zip` is not `zip`), optional .exe or .cmd."""
+    return re.compile(r'(?<![\w.-])(?:' + names + r')(?:\.exe|\.cmd)?(?![\w-])', re.IGNORECASE)
 
+
+WORD_AFTER = re.compile(r'\s+(\S+)')
+
+
+class Subcommand(NamedTuple):
+    """`program [--opt [value]]... sub`. A token walk (each word is read once, so it is linear; the regex it replaces
+    backtracked exponentially on many options): a word with a leading dash is an option, and the next word is its value
+    unless the option has `=` or that word is the subcommand; any other word ends the walk."""
+    program: object
+    sub: str
+
+    def ends(self, text: str) -> list:
+        out = []
+        for m in self.program.finditer(text):
+            pos, value_next = m.end(), False
+            while True:
+                w = WORD_AFTER.match(text, pos)
+                if not w:
+                    break
+                pos = w.end()
+                core = w.group(1).strip('"\'')
+                if core.startswith('-'):
+                    value_next = '=' not in core
+                elif core.lower() == self.sub:
+                    out.append(pos)
+                    break
+                elif value_next:
+                    value_next = False
+                else:
+                    break
+        return out
+
+
+ANY_PROGRAM = re.compile(r'(?:)')  # the rule of a name that is a secret option in any tool
+OPERATOR_WORDS = {'|', '||', '&&', '&', ';'}  # a program's options end at a shell operator (a word of its own, or a word ending in ;)
 
 OPTION_RULES = (
-    (re.compile(r'\bsshpass(?:\.exe)?\b', re.IGNORECASE), ('-p',), True, True, False),
+    (_program('sshpass'), ('-p',), True, True, False),
     (re.compile(r'\b(?:mysql|mariadb)\w*(?:\.exe)?\b', re.IGNORECASE), ('-[ABCEGHNUVWXbfnqrstvw]*p',), False, True, False),  # -P is the port; `-p db` is a prompt and a database, so glued only
-    (re.compile(r'\bredis-cli(?:\.exe)?\b', re.IGNORECASE), ('-a',), True, False, False),
-    (_subcommand('(?:docker|podman)', 'login'), ('-p',), True, False, False),
-    (_subcommand('az', 'login'), ('-p',), True, False, False),
-    (re.compile(r'\bcurl(?:\.exe)?\b', re.IGNORECASE), ('--proxy-user', '--user', '-[A-Za-z]*u'), True, True, False),
-    (re.compile(r'\b(?:sqlcmd|bcp)(?:\.exe)?\b', re.IGNORECASE), ('-P',), True, True, False),  # the -p of sqlcmd is statistics, not a password
-    (re.compile(r'\b7z[arz]?(?:\.exe)?\b', re.IGNORECASE), ('-p',), False, True, False),
-    (re.compile(r'\b(?:un)?zip(?:\.exe)?\b', re.IGNORECASE), ('-P',), True, True, False),
-    (re.compile(r'\bpsexec(?:64)?(?:\.exe)?\b', re.IGNORECASE), ('-p',), True, False, False),
-    (re.compile(r'\bsmbclient(?:\.exe)?\b', re.IGNORECASE), ('--user', '-U'), True, True, False),  # -U user%password
-    (re.compile(r'(?:)'), ('--user', '--basic', '--proxy-user'), True, False, True),  # any tool: --user me:SECRET
+    (_program('redis-cli'), ('-a',), True, False, False),
+    (Subcommand(_program('docker|podman'), 'login'), ('-p',), True, False, False),
+    (Subcommand(_program('az'), 'login'), ('-p',), True, False, False),
+    (_program('curl'), ('--proxy-user', '--user', '-[A-Za-z]*u'), True, True, False),
+    (_program('sqlcmd|bcp'), ('-P',), True, True, False),  # the -p of sqlcmd is statistics, not a password
+    (_program('7z[arz]?'), ('-p',), False, True, False),
+    (_program('unzip|zip'), ('-P',), True, True, False),
+    (_program('psexec(?:64)?'), ('-p',), True, False, False),
+    (_program('smbclient'), ('--user', '-U'), True, True, False),  # -U user%password
+    (ANY_PROGRAM, ('--user', '--basic', '--proxy-user'), True, False, True),  # any tool: --user me:SECRET
 )
 NET_USE = re.compile(r'\bnet(?:\.exe)?\s+use\b', re.IGNORECASE)  # net use [device] \\server\share PASSWORD [/user:x]
 TOKEN_PREFIX = re.compile(  # well-known token shapes; the whole run up to a blank or quote is hidden
@@ -738,7 +773,20 @@ def _htpasswd_masks(text: str, ws: list, after: int) -> list:
     return [(positional[index].start, positional[index].end)] if len(positional) > index else []
 
 
-def _reading_masks(text: str, d: Dialect, names: list, opts: list, net_after: Optional[int],
+def _operator_breaks(text: str, ws: list) -> list:
+    """Positions where a shell operator ends a command in this reading: the start of a lone `|`, `||`, `&&`, `&` or `;`
+    word, the end of a word that ends in `;`. Quote-aware, because it works on the words of the dialect."""
+    breaks = []
+    for w in ws:
+        core = text[w.start:w.end]
+        if core in OPERATOR_WORDS:
+            breaks.append(w.start)
+        elif core.endswith(';'):
+            breaks.append(w.end)
+    return breaks
+
+
+def _reading_masks(text: str, d: Dialect, names: list, rules: list, net_after: Optional[int],
                    htpasswd_after: Optional[int] = None) -> list:
     ws = words(text, d)
     starts = [w.start for w in ws]
@@ -747,8 +795,16 @@ def _reading_masks(text: str, d: Dialect, names: list, opts: list, net_after: Op
         j = bisect.bisect_right(starts, ns) - 1
         if j >= 0 and ns < ws[j].end:
             masks += _name_mask(text, ws, j, ne, auth)
-    for p, e, spaced, glued, colon in opts:
-        masks += _option_masks(text, ws, starts, p, e, spaced, glued, colon)
+    breaks = _operator_breaks(text, ws)
+    seen = set()
+    for idx, after, pattern, spaced, glued, colon, bounded in rules:
+        k = bisect.bisect_left(breaks, after) if bounded else len(breaks)
+        limit = breaks[k] if k < len(breaks) else len(text)
+        if (idx, limit) in seen:  # an earlier occurrence of the program in the same command already covers this one
+            continue
+        seen.add((idx, limit))
+        masks += [mask for m in pattern.finditer(text, after, limit)
+                  for mask in _option_masks(text, ws, starts, m.start(), m.end(), spaced, glued, colon)]
     if net_after is not None:
         masks += _net_use_masks(text, ws, net_after)
     if htpasswd_after is not None:
@@ -773,14 +829,17 @@ def redact(text: str) -> str:
     Masks are whole shell words (see DIALECTS): after `name=` or `name:` the rest of the word; after a name in space
     form the whole next word; after a name followed by a space inside a quoted argument the rest of that argument."""
     names = [(m.start(), m.end(), bool(AUTH_NAME.search(m.group()))) for m in NAME.finditer(text)
-             if SECRET_NAME.search(m.group()) or PASS_FLAG.fullmatch(m.group())
-             or is_secret_name(m.group(), text[m.end():m.end() + 8].lstrip(NAME_END_SKIP)[:1])]
-    opts = []
-    for program, options, spaced, glued, colon in OPTION_RULES:
-        first = program.search(text)
-        if first:
-            pattern = _option_pattern(options, glued)
-            opts += [(m.start(), m.end(), spaced, glued, colon) for m in pattern.finditer(text, first.end())]
+             if not PASSWD_FILE.fullmatch(m.group())
+             and (SECRET_NAME.search(m.group()) or PASS_FLAG.fullmatch(m.group())
+                  or is_secret_name(m.group(), text[m.end():m.end() + 8].lstrip(NAME_END_SKIP)[:1]))]
+    rules = []
+    for idx, (program, options, spaced, glued, colon) in enumerate(OPTION_RULES):
+        pattern = _option_pattern(options, glued)
+        if program is ANY_PROGRAM:
+            rules.append((idx, 0, pattern, spaced, glued, colon, False))
+        else:
+            ends = program.ends(text) if isinstance(program, Subcommand) else [m.end() for m in program.finditer(text)]
+            rules += [(idx, end, pattern, spaced, glued, colon, True) for end in ends]
     net = NET_USE.search(text)
     htpasswd = HTPASSWD.search(text)
     masks = [(m.end(1), m.end() - 1) for m in REDACT_URL_USER.finditer(text)]
@@ -793,7 +852,7 @@ def redact(text: str) -> str:
     for hook in WEBHOOK_KNOWN.finditer(text):
         masks += [(hook.start(1) + t.start(), hook.start(1) + t.end()) for t in WEBHOOK_KNOWN_SEGMENT.finditer(hook.group(1))]
     for d in DIALECTS:
-        masks += _reading_masks(text, d, names, opts, net.end() if net else None, htpasswd.end() if htpasswd else None)
+        masks += _reading_masks(text, d, names, rules, net.end() if net else None, htpasswd.end() if htpasswd else None)
     out, pos = [], 0
     for a, b in _merge(masks):
         out.append(text[pos:a])
