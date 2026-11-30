@@ -260,6 +260,9 @@ class InferWeightTest(unittest.TestCase):
                              ('uv run pytest tests/test_a.py', 1),
                              ('uv run pytest -n 4 tests/test_a.py', 4),
                              ('uv run python -m pytest -n 4 tests/test_a.py', 4),
+                             ('coverage run -m pytest -n 4 tests/x', 4),
+                             ('python -m coverage run --source=src -m pytest -n 2 tests/x', 2),
+                             ('uv run -- pytest -n 3 tests/test_a.py', 3),
                              ('poetry run pytest tests/test_a.py', 1),
                              ('CI=1 pytest -n 2 tests/test_a.py', 2),
                              ('env FOO=1 pytest -n 2 tests/test_a.py', 2)):

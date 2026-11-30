@@ -509,3 +509,153 @@ def test_hook_process_time_under_300_ms():
 def test_heredoc_and_substitution_edges(command, expected):
     got = verdict(command)
     assert got == expected, command
+
+
+# Round audit-r0, Fable M1: the wrapped command is everything after the first `--` of orion-run, whatever its options
+def orion_run_options():
+    """(option string, takes a value) of every option of orion_run.parse_args, read from the real parser."""
+    sys.path.insert(0, str(HOOKS))
+    import argparse
+    import orion_run
+    seen = []
+    original = argparse.ArgumentParser.parse_args
+
+    def spy(self, args=None, namespace=None):
+        seen.append(self)
+        return original(self, args, namespace)
+
+    argparse.ArgumentParser.parse_args = spy
+    try:
+        orion_run.parse_args([])
+    finally:
+        argparse.ArgumentParser.parse_args = original
+    options = []
+    for action in seen[0]._actions:
+        for flag in action.option_strings:
+            if flag not in ('-h', '--help'):
+                options.append((flag, action.nargs != 0))
+    return options
+
+
+def test_orion_run_option_list_is_read_from_its_parser():
+    flags = {flag for flag, _ in orion_run_options()}
+    assert {'--label', '--wait-max', '--cpu', '--ram', '--exclusive'} <= flags
+
+
+@pytest.mark.parametrize('flag,valued', orion_run_options())
+@pytest.mark.parametrize('form', ['{flag} {value}', '{flag}={value}'])
+@pytest.mark.parametrize('inner', ['pytest -x -q', 'python -m pytest', 'npm test', 'coverage run -m pytest'])
+def test_every_orion_run_option_still_denies_a_workers_full_suite(flag, valued, form, inner):
+    if not valued and '=' in form:
+        pytest.skip('a flag without a value has no = form')
+    given = form.format(flag=flag, value='2') if valued else flag
+    command = 'orion-run %s -- %s' % (given, inner)
+    assert verdict(command, agent='software-engineer') == WORKER
+    assert verdict(command) == PASS  # the main session may run it
+
+
+def test_options_after_the_first_double_dash_belong_to_the_wrapped_command():
+    narrow = 'orion-run --cpu 2 -- python -I round_guard.py red-green --base r1 --expect X -- pytest tests'
+    assert verdict(narrow, agent='software-engineer') == PASS
+    assert verdict('orion-run --exclusive -- pytest tests/test_a.py -x', agent='software-engineer') == PASS
+    assert verdict('orion-run --cpu 2 -- pytest tests/test_a.py -x --exclusive', agent='software-engineer') == PASS
+
+
+def test_orion_run_without_a_double_dash_launches_nothing():
+    assert verdict('orion-run --cpu 2 pytest', agent='software-engineer') == PASS
+
+
+# Round audit-r0, Fable M2: everyday launch forms of a runner
+NEW_LAUNCHES = [
+    'yarn jest', 'yarn jest src/a.test.ts', 'yarn vitest', 'pnpm vitest run', 'pnpm jest', 'bun vitest', 'yarn run vitest',
+    'npm run jest', 'pnpm playwright test', 'pnpm exec jest', 'npx jest', 'pnpm dlx vitest',
+    'coverage run -m pytest', 'coverage run --source=src -m pytest tests', 'coverage run --source src -m pytest',
+    'coverage run -p -m pytest', 'coverage run --module pytest', 'python -m coverage run -m pytest tests',
+    'coverage --debug=x run -m pytest', 'uv run coverage run -m pytest',
+    'python -m unittest', 'python -m unittest discover', 'python -m unittest discover -s tests', 'python -m unittest tests.test_a',
+    'python3 -I -m unittest -v', 'uv run -- pytest', 'uv run --with x -- pytest', 'poetry run -- pytest', 'uvx tox',
+    'tox', 'tox -e py311', 'nox -s tests', 'python -m tox', 'python -m nox', 'uv run tox', 'pipx run nox',
+    '$out = pytest', 'FOO=1 tox -p',
+]
+
+# PowerShell only: assignments and script blocks
+NEW_POWERSHELL_LAUNCHES = [
+    '$out = python -m pytest hooks/tests 2>&1', '$out= python -m pytest', '$r = (pytest)', '$r += pytest', '$r = & pytest',
+    '$r = & "C:\\venv\\Scripts\\python.exe" -m pytest',
+    'Measure-Command { pytest }', 'Measure-Command {pytest}', 'Measure-Command { python -m pytest hooks/tests }',
+    'try { pytest } catch { }', 'try { pytest } finally { Pop-Location }', 'try { Push-Location x; npm test } catch { throw }',
+    'try { git status } catch { pytest }', 'try { } finally { pytest }', '& { pytest }', '& { cd web; npm test }',
+    'Start-Job { pytest }', 'Invoke-Command -ScriptBlock { yarn jest }', '1..3 | % { pytest }',
+    'if ($true) {pytest}', 'foreach ($f in $files) { coverage run -m pytest $f }', '$t = Measure-Command { tox }',
+    '$null = pytest', '$out = Measure-Command { pnpm vitest run } 2>&1',
+]
+
+NEW_MENTIONS = [
+    'echo "$out = pytest"', "echo '$x = pytest'", 'git commit -m "yarn jest and coverage run -m pytest and tox"',
+    'grep -rn "unittest discover" docs', 'cat tox.ini', 'ls .tox', 'rm -rf .tox .nox',
+    'coverage report', 'coverage html', 'coverage combine', 'coverage run script.py', 'coverage run --source=src app.py',
+    'python -m coverage report', 'python -m unittest --help', 'python -m unittest -h', 'tox --version', 'tox --help',
+    'tox --listenvs', 'nox --list', 'nox --version', 'yarn install', 'yarn add -D vitest', 'pnpm add -D jest', 'pnpm install',
+    'yarn jest --help', 'pnpm vitest --version', 'pip install tox nox', 'uv add tox', 'uv run -- python script.py',
+    'uv run -- echo pytest', 'python -m unittest_helper', 'python -m tox_helper', 'echo tox', 'which tox', 'git log -- tox.ini',
+    'npm run build', 'npm run vitest-docs', 'yarn build', 'bun install',
+]
+
+NEW_POWERSHELL_MENTIONS = [
+    'Write-Host "{ pytest }"', 'Write-Host "$out = pytest"', '$out = "pytest"', "$x = 'tox'", '$out = Get-Content pytest.ini',
+    '$out = git log --oneline', 'Measure-Command { Get-Content pytest.ini }', 'Measure-Command { git status }',
+    'try { git status } catch { Write-Host pytest }', 'try { Get-Content tox.ini } finally { Pop-Location }',
+    '& { Get-ChildItem }', '$h = @{ a = 1; b = "pytest" }', 'Write-Host ${env:HOME}', '$x = $y', '$n = 1 + 2',
+    '$r = Select-String -Path *.py -Pattern "pytest"', '$out = pip install pytest', '$out = python -m pytest --collect-only',
+    '$out = pytest --version', 'Start-Job { Get-Date }', "Invoke-Command -ScriptBlock { echo 'yarn jest' }",
+]
+
+
+@pytest.mark.parametrize('command', NEW_LAUNCHES)
+def test_more_runner_launch_forms_are_denied(command):
+    assert verdict(command) == LOCK
+    assert verdict(command, tool='PowerShell') == LOCK
+    assert verdict(command, agent='software-engineer') in (LOCK, WORKER)
+
+
+@pytest.mark.parametrize('command', NEW_POWERSHELL_LAUNCHES)
+def test_powershell_assignments_and_script_blocks_are_denied(command):
+    assert verdict(command, tool='PowerShell') == LOCK
+
+
+@pytest.mark.parametrize('command', NEW_MENTIONS)
+def test_more_mentions_and_information_calls_pass(command):
+    assert verdict(command) == PASS
+    assert verdict(command, tool='PowerShell') == PASS
+
+
+@pytest.mark.parametrize('command', NEW_POWERSHELL_MENTIONS)
+def test_powershell_mentions_and_blocks_without_a_runner_pass(command):
+    assert verdict(command, tool='PowerShell') == PASS
+
+
+def test_replacement_puts_orion_run_before_the_runner_inside_a_script_block_and_after_an_assignment():
+    reason = reason_of('$out = python -m pytest hooks/tests 2>&1', tool='PowerShell')
+    assert 'Run instead: $out = orion-run -- python -m pytest hooks/tests 2>&1 . ' in reason
+    reason = reason_of('Measure-Command { pytest tests/a.py }', tool='PowerShell')
+    assert 'Run instead: Measure-Command { orion-run -- pytest tests/a.py } . ' in reason
+
+
+@pytest.mark.parametrize('command', [
+    'orion-run -- coverage run -m pytest', 'orion-run -- python -m unittest discover', 'orion-run -- tox',
+    'orion-run -- tox -e py311', 'orion-run -- nox -s tests', 'orion-run -- yarn jest', 'orion-run -- pnpm vitest run',
+    'orion-run -- uv run -- pytest', 'orion-run --cpu 2 -- python -m unittest',
+])
+def test_workers_full_suite_forms_are_denied_through_orion_run(command):
+    assert verdict(command, agent='software-engineer') == WORKER
+    assert verdict(command) == PASS
+
+
+@pytest.mark.parametrize('command', [
+    'orion-run -- coverage run -m pytest tests/test_a.py', 'orion-run -- python -m unittest tests.test_a',
+    'orion-run -- python -m unittest discover -s tests/unit', 'orion-run -- yarn jest src/a.test.ts',
+    'orion-run -- pnpm vitest run src/a.test.ts', 'orion-run -- uv run -- pytest tests/test_a.py -x',
+    'orion-run --cpu 2 -- coverage run --source=src -m pytest -n 2 tests/test_a.py',
+])
+def test_workers_narrow_runs_pass_through_orion_run(command):
+    assert verdict(command, agent='software-engineer') == PASS
