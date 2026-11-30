@@ -1637,3 +1637,136 @@ def test_program_options_are_tied_to_their_program():
 def test_url_userinfo_hides_the_whole_userinfo():
     out = bc.redact('git clone https://me:QZpw9@example.com/r.git')
     assert 'QZpw9' not in out and out.endswith('@example.com/r.git')
+
+
+# ---- audit batch C, round 1: redaction closed as classes (program options, secret-name family, token shapes, webhooks)
+S = C1_SECRET
+
+
+@pytest.mark.parametrize('cmd', [
+    'curl -sSu me:%s https://h', 'curl -sSume:%s https://h', 'curl -u me:%s https://h', 'curl -Lsu me:%s https://h',
+    'curl --user me:%s https://h', 'curl -fsSLu me:%s https://h', 'curl.exe -su me:%s https://h',
+    'docker --context prod login -u me -p %s', 'docker -H tcp://h:2375 --tlsverify login -u me -p %s',
+    'docker --debug login -u me -p %s', 'docker login -u me -p %s h', 'docker.exe -c ctx login -p %s', 'podman --remote login -p %s',
+    'az login --service-principal -u app -p %s -t t', 'az --debug login -p %s',
+    'net use \\\\srv\\share /user:me %s', 'net use Z: \\\\srv\\share /user:DOMAIN\\me %s /persistent:no',
+    'net use Z: \\\\srv\\share /persistent:no %s', 'net use \\\\srv\\share %s', 'net use Z: \\\\srv\\share %s /user:me',
+    'bash -c "curl -sSu me:%s https://h"', 'bash -c "docker --context prod login -u me -p %s"',
+    'sqlcmd -S srv -U sa -P %s -Q "select 1"', 'bcp db.dbo.t out f.dat -S srv -U sa -P %s', 'sqlcmd -P%s',
+    '7z a -p%s x.7z dir', '7za x -p%s x.7z', 'zip -P %s out.zip f', 'unzip -P %s x.zip', 'psexec \\\\host -u admin -p %s cmd',
+    'smbclient //srv/share -U user%%%s', 'htpasswd -b .htpasswd user %s', 'htpasswd -bc .htpasswd user %s',
+    'htpasswd -nb user %s', 'mysql -Bp%s db',
+])
+def test_program_option_forms_hide_the_value(cmd):
+    out = bc.redact(cmd % S)
+    assert 'hunt3r7' not in out, f'SECRET SHOWN: {out}'
+
+
+@pytest.mark.parametrize('cmd', [
+    'curl -sS https://h', 'curl -sSL -o out https://h', 'curl -H "Accept: x" https://h/u', 'docker --context prod run -p 8080:80 img',
+    'docker --context prod login registry.example.com', 'docker --debug ps -a', 'az login --use-device-code', 'az group list',
+    'sqlcmd -S host -Q "select 1"', 'sqlcmd -S host -U sa -p', 'bcp db.dbo.t out f.dat -S host', '7z a x.7z dir', '7z x x.7z -oout',
+    'zip -r out.zip dir', 'unzip x.zip -d out', 'psexec \\\\host cmd', 'smbclient //srv/share -N',
+    'net use Z: \\\\srv\\share /user:me', 'net use \\\\srv\\share /delete && dir', 'mysql -Bs -h host db',
+])
+def test_program_option_forms_without_a_secret_stay_readable(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+def test_net_use_stops_at_a_shell_operator():
+    cmd = 'net use \\\\srv\\share /user:me && echo ok'
+    assert bc.redact(cmd) == cmd
+
+
+# the family of secret names, from a generated table (the family came back twice when only picked rows were tested)
+PASS_PREFIXES = ['store', 'srcstore', 'deststore', 'key', 'db', 'root', 'admin', 'sudo', 'ssl', 'my']
+FAMILY_NAMES = (['pass'] + [p + 'pass' for p in PASS_PREFIXES] + [p + sep + 'pass' for p in PASS_PREFIXES for sep in '-_']
+                + ['mfa', 'totp', '2fa', 'otp', 'db-mfa', 'app_totp'])
+
+
+@pytest.mark.parametrize('name', FAMILY_NAMES)
+@pytest.mark.parametrize('dashes', ['-', '--'])
+@pytest.mark.parametrize('separator', [' ', '=', ': '])
+def test_secret_name_family_is_hidden_with_every_prefix_and_separator(name, dashes, separator):
+    out = bc.redact(f'python x.py {dashes}{name}{separator}{S} --keep readable')
+    assert 'hunt3r7' not in out, f'SECRET SHOWN: {out}'
+    assert out.endswith('--keep readable'), out
+
+
+@pytest.mark.parametrize('name', [n for n in FAMILY_NAMES if n != 'pass'])
+def test_secret_name_family_as_assignment_and_camel_case(name):
+    out = bc.redact(f'{name.upper().replace("-", "_")}={S} python x.py')
+    assert 'hunt3r7' not in out and out.endswith('python x.py'), out
+    if name.endswith('pass') and len(name) > 4:
+        assert 'hunt3r7' not in bc.redact(f'python x.py --{name[:-4]}Pass {S}')
+
+
+@pytest.mark.parametrize('cmd', ['echo pass', 'python x.py bypass', 'python x.py --passthrough x', 'ls compass', 'python x.py --mfa-docs'])
+def test_a_bare_word_ending_in_pass_stays_readable(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+def test_ordinary_words_ending_in_pass_stay_readable_even_as_options():
+    for word in ('bypass', 'compass', 'overpass', 'underpass', 'surpass', 'trespass', 'encompass', 'db-bypass'):
+        assert bc.redact(f'python x.py --{word} x {word}=1') == f'python x.py --{word} x {word}=1'
+
+
+@pytest.mark.parametrize('token', [
+    'sk_live_%s0000', 'sk_test_%s0000', 'rk_live_%s0000', 'npm_%s0000000000', 'pypi-AgEIcHlwaS5vcmc%s',
+    'hf_%s0000000000000', 'AIzaSy%s000000000000000000000000000', 'xapp-1-A0-%s-0000',
+])
+def test_more_token_shapes_are_hidden(token):
+    out = bc.redact('python x.py ' + token % 'hunt3r7')
+    assert out == 'python x.py ***', out
+
+
+def test_telegram_bot_token_is_hidden_and_the_method_stays():
+    out = bc.redact('curl https://api.telegram.org/bot123456:hunt3r7TokenValue/sendMessage')
+    assert out == 'curl https://api.telegram.org/bot***/sendMessage', out
+
+
+@pytest.mark.parametrize('cmd', [
+    'python x.py pk_live_publishable0000', 'python x.py npm_config_registry', 'python x.py npm install', 'python x.py hf_hub_download',
+    'python x.py pypi-server', 'python x.py AIzaShort', 'python x.py https://api.telegram.org/botfather',
+    'python x.py skeleton_live_x', 'python x.py xapp-short',
+])
+def test_token_shapes_do_not_hide_ordinary_words(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+@pytest.mark.parametrize('url', [
+    'https://example.com/services/customer-management/v1', 'https://github.com/org/repo/hooks/pre-commit-config-example',
+    'https://example.com/hooks/list-of-all-the-handlers', 'https://example.com/webhooks/subscription-management',
+])
+def test_webhook_paths_with_readable_words_stay_readable(url):
+    assert bc.redact('curl ' + url) == 'curl ' + url
+
+
+@pytest.mark.parametrize('url', [
+    'https://example.com/hooks/a1b2c3d4e5f6g7h8', 'https://example.com/services/AbCdEfGhIjKlMn', 'https://hooks.example.com/x/9f8e7d6c5b4a3',
+    'https://example.com/webhooks/12/TokenValueLongEnough?wait=1',
+])
+def test_webhook_path_tokens_are_hidden(url):
+    out = bc.redact('curl ' + url)
+    assert '***' in out and not re.search(r'a1b2c3|AbCdEf|9f8e7d|TokenValue', out), out
+
+
+@pytest.mark.parametrize('url', [
+    'https://hooks.slack.com/services/T000/B000/lowercaseonlytokenvalue', 'https://discord.com/api/webhooks/123456789012345678/lowercaseonlytokenvalue',
+    'https://acme.webhook.office.com/webhookb2/lowercase-guid-like-value/IncomingWebhook/lowercaseonlytokenvalue',
+    'https://outlook.office.com/webhook/lowercase-guid-like-value/IncomingWebhook/lowercaseonlytokenvalue',
+])
+def test_known_webhook_hosts_hide_every_long_segment(url):
+    out = bc.redact('curl ' + url)
+    assert 'lowercaseonly' not in out and 'lowercase-guid' not in out, out
+    assert out.startswith('curl https://')
+
+
+def test_nested_quote_option_hides_only_its_value_and_keeps_the_closing_quote():
+    assert bc.redact('bash -c "curl -u me:%s https://h"' % S) == 'bash -c "curl -u *** https://h"'
+    assert bc.redact('bash -c "curl -u me:%s"' % S) == 'bash -c "curl -u ***"'  # the value ends before the closing quote
+    assert bc.redact('bash -c "curl -u   me:%s   https://h"' % S) == 'bash -c "curl -u   ***   https://h"'  # blanks stay
+    assert bc.redact('bash -c "curl -u"') == 'bash -c "curl -u"'  # no value: nothing to hide, nothing eaten
+    assert bc.redact('bash -c "curl -u   "') == 'bash -c "curl -u   "'
+    assert bc.redact('bash -c "curl -u x"') == 'bash -c "curl -u ***"'  # a one-character value is a value
+    assert bc.redact('bash -c "curl -u me:%s https://h -o out"' % S) == 'bash -c "curl -u *** https://h -o out"'
