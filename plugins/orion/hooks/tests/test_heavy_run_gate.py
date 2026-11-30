@@ -738,3 +738,29 @@ def test_workers_hatch_deno_npm_it_full_suites_are_denied_through_orion_run():
     for command in ('orion-run -- hatch test', 'orion-run -- npm it', 'orion-run -- deno test'):
         assert verdict(command, agent='software-engineer') == WORKER, command
     assert verdict('orion-run -- hatch test tests/test_a.py', agent='software-engineer') == PASS
+
+
+# Round audit-a-r2 minors
+@pytest.mark.parametrize('command', ['hatch run pytest', 'hatch run python -m pytest tests', 'hatch run pytest tests/a.py',
+                                     'hatch run test', 'hatch run test:pytest', 'hatch run test:cov', 'deno task test',
+                                     'deno task test:unit', 'hatch -v run test', 'tox -e py311 -- -l', 'tox -- -l',
+                                     'nox -s tests -- -l', 'python -Pm pytest', 'python -Rm pytest', 'python -IPRm pytest'])
+def test_round_two_launch_forms_are_denied(command):
+    assert verdict(command) == LOCK
+
+
+@pytest.mark.parametrize('command', ['tox list', 'tox l', 'tox config', 'tox c', 'tox config -e py311', 'nox --list-sessions',
+                                     'nox --list', 'tox -l', 'hatch run lint', 'hatch run fmt', 'deno task build',
+                                     'deno task start', 'hatch run testdata:build', 'python -Pm pip install x',
+                                     'python -Rm venv x'])
+def test_round_two_information_and_other_forms_pass(command):
+    assert verdict(command) == PASS
+
+
+def test_workers_round_two_forms_through_orion_run():
+    assert verdict('orion-run -- hatch test tests/test_a.py -x', agent='software-engineer') == PASS
+    assert verdict('orion-run -- hatch run pytest tests/test_a.py', agent='software-engineer') == PASS
+    for command in ('orion-run -- tox -- -l', 'orion-run -- tox -e py311 -- -l', 'orion-run -- hatch run test',
+                    'orion-run -- deno task test', 'orion-run -- hatch run pytest', 'orion-run -- python -Pm pytest'):
+        assert verdict(command, agent='software-engineer') == WORKER, command
+    assert verdict('orion-run -- tox list', agent='software-engineer') == PASS

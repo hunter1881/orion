@@ -41,7 +41,8 @@ variable program or an alias is NOT seen; neither is `$x=cmd` written without a 
 written as a bare argument of a mention (`Write-Host {pytest}`) is read as code. A PowerShell word followed by a separate
 `=` (`jest = '^29'` inside `@{ ... }`) is a hashtable entry or assignment, never a launch. Not seen, on purpose (cover
 project commands with `heavy_commands`): make, just, Invoke-Expression / iex, `$x =pytest`, `[string]$x = pytest`,
-`$a, $b = pytest`, `${x} = pytest`, `pwsh -Command "..."`, `cmd /c ...`. tox -l / -a and nox -l only list. The aim is to stop an agent's mistake, not a person working around it.
+`$a, $b = pytest`, `${x} = pytest`, `pwsh -Command "..."`, `cmd /c ...`. tox -l / -a, tox list|l|config|c and nox -l / --list-sessions only list (read before the first `--` only:
+`tox -e py311 -- -l` is a real run). `hatch run test[:x]` and `deno task test[:x]` count as test scripts. The aim is to stop an agent's mistake, not a person working around it.
 
 Fail open: malformed input, an unreadable config or any internal error exits 0 with no output, like the other gates.
 Python 3.9+, standard library only.
@@ -84,9 +85,10 @@ RUN_SUBCOMMANDS = {'vitest': {'run', 'watch'}, 'karma': {'start'}, 'stryker': {'
 MODULE_RUNNERS = {'pytest', 'unittest', 'tox', 'nox'}
 DIRECT_BINARIES = RUNNERS | {'playwright', 'ng'}  # `yarn jest`, `pnpm vitest run`, `bun vitest`: the package binary by name
 COVERAGE_VALUED = {'--rcfile', '--include', '--omit', '--source', '--data-file', '--context', '--debug', '--concurrency'}
-INFO_FLAGS_BY_RUNNER = {'tox': {'-l', '-a'}, 'nox': {'-l'}}  # never `-l` globally: pytest -l is --showlocals
+INFO_FLAGS_BY_RUNNER = {'tox': {'-l', '-a'}, 'nox': {'-l', '--list-sessions'}}  # never `-l` globally: pytest -l is --showlocals
+INFO_SUBCOMMANDS = {'tox': {'list', 'l', 'config', 'c'}}  # tox 4 subcommands that only print
 TEST_ALIASES = {'test', 't', 'tst', 'it', 'cit', 'install-test', 'install-ci-test'}  # npm test, npm it, npm install-test
-PYTHON_MODULE_FLAG = re.compile(r'^-([BbdEiIOqsSuvx]*)m(.*)$')  # -m, -mpytest, -Im, -Impytest (flags without a value)
+PYTHON_MODULE_FLAG = re.compile(r'^-([BbdEiIOPqRsSuvx]*)m(.*)$')  # -m, -mpytest, -Im, -Impytest (flags without a value)
 PS_ASSIGN_OPERATORS = {'=', '+=', '-=', '*=', '/=', '%=', '??='}
 PS_ASSIGN_WORD = re.compile(r'^\$[\w:.]+(?:[+\-*/%]|\?\?)?=$')
 PACKAGE_MANAGERS = {'npm', 'pnpm', 'yarn', 'bun'}
@@ -367,6 +369,9 @@ def resolve(words: list):
         i = skip_options(rest, 0)
         if rest[i:i + 1] == ['test']:
             return runner(prog + ' test', rest[i + 1:])
+        script = {'hatch': 'run', 'deno': 'task'}[prog]  # hatch run test[:env], deno task test: a script named test*
+        if rest[i:i + 1] == [script] and i + 1 < len(rest) and is_test_script(rest[i + 1]):
+            return runner('%s %s %s' % (prog, script, rest[i + 1]), rest[i + 2:])
         if prog == 'deno':
             return None
     if prog == 'playwright':
@@ -419,7 +424,10 @@ def coverage_run(args: list):
 
 def runner(name: str, args: list, subcommands=None):
     """A Launch unless the arguments only ask for information (--collect-only, --version, --help ...)."""
-    if any(a in SAFE_FLAGS for a in args) or any(a in INFO_FLAGS_BY_RUNNER.get(name, ()) for a in args):
+    own = args[:args.index('--')] if '--' in args else args  # after `--` the flags belong to the wrapped test runner
+    if any(a in SAFE_FLAGS for a in args) or any(a in INFO_FLAGS_BY_RUNNER.get(name, ()) for a in own):
+        return None
+    if args and args[0] in INFO_SUBCOMMANDS.get(name, ()):
         return None
     subs = subcommands if subcommands is not None else RUN_SUBCOMMANDS.get(name, ())
     if args and args[0] in subs:
