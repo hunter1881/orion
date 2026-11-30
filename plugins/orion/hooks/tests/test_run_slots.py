@@ -201,8 +201,12 @@ class InferWeightTest(unittest.TestCase):
                         'pytest -m=slow tests/test_a.py', 'pytest -mslow tests/test_a.py'):
             with self.subTest(command=command):
                 self.check(command, BUDGET, exclusive=True)
-        w = run_slots.infer_weight(['pytest', '-m', 'not slow', 'tests/test_a.py'], SETTINGS, {}, None)
-        self.assertTrue(w.exclusive)  # any -m expression with the word slow, even a negated one
+        for expr, exclusive in (('slow', True), ('slow or e2e', True), ('slow and not flaky', True), ('not flaky and slow', True),
+                                ('not slow', False), ('unit and not slow', False), ('NOT  slow', False),
+                                ('not (slow)', False), ('not slow or slow', True)):
+            with self.subTest(expr=expr):
+                w = run_slots.infer_weight(['pytest', '-m', expr, 'tests/test_a.py'], SETTINGS, {}, None)
+                self.assertEqual((w.exclusive, w.cpu), (exclusive, BUDGET if exclusive else 1))
         self.check('pytest -m unit tests/test_a.py', 1)
         self.check('pytest -m slower tests/test_a.py', 1)
 
@@ -228,10 +232,16 @@ class InferWeightTest(unittest.TestCase):
                 self.assertEqual(w.ram_gb, 0.5 * HALF)
 
     def test_unknown_and_other_commands_are_exclusive(self):
-        for command in ('make build', 'python script.py', 'dotnet stryker', 'stryker run', 'echo hi', 'ffmpeg -i a b', '',
-                        'pytest --collect-only'):
+        for command in ('make build', 'python script.py', 'dotnet stryker', 'stryker run', 'echo hi', 'ffmpeg -i a b', ''):
             with self.subTest(command=command):
                 self.check(command, BUDGET, exclusive=True)
+
+    def test_listing_and_help_runs_weigh_one_slot(self):
+        for command in ('pytest --collect-only tests/test_a.py', 'pytest --co', 'pytest --collect-only', 'pytest --version',
+                        'vitest --help', 'dotnet test --list-tests tests/A.csproj', 'python -m pytest --markers'):
+            with self.subTest(command=command):
+                self.check(command, 1)
+        self.check('make --help', BUDGET, exclusive=True)
 
     def test_runner_path_forms_on_windows_and_posix(self):
         for command, cpu in (('python -m pytest tests/test_a.py', 1),

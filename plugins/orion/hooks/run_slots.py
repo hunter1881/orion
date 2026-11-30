@@ -35,6 +35,7 @@ RAM_PER_CPU_GB = 0.5
 HALF_RUNNERS = {'vitest', 'jest', 'karma', 'playwright test', 'ng test', 'dotnet test'}
 PACKAGE_TEST = re.compile(r'^(?:npm|pnpm|yarn|bun) (?:test|t|tst|test:\S*|run test(?::\S*)?|run-script test(?::\S*)?)$')
 SLOW_WORD = re.compile(r'\bslow\b', re.I)
+NOT_BEFORE = re.compile(r'(?:^|\W)not\s+\(*\s*$', re.I)
 XDIST_AUTO = ('auto', 'logical')
 
 
@@ -185,9 +186,14 @@ def has_slow_marker(args: list) -> bool:
             value = args[k + 1]
         elif arg.startswith('-m') and len(arg) > 2 and not arg.startswith('--'):
             value = arg[2:].lstrip('=')
-        if value is not None and SLOW_WORD.search(value):
+        if value is not None and selects_slow(value):
             return True
     return False
+
+
+def selects_slow(expression: str) -> bool:
+    """True when a -m expression has the word `slow` that is not directly negated (`not slow`)."""
+    return any(not NOT_BEFORE.search(expression[:m.start()]) for m in SLOW_WORD.finditer(expression))
 
 
 def config_list(project_config: dict, key: str) -> list:
@@ -208,6 +214,10 @@ def infer_weight(argv, settings: Settings, project_config, cwd=None) -> Weight:
     if any(p.search(text) for p in patterns):
         return exclusive_weight(settings, 'a heavy command of this project')
     launch = heavy_run_gate.resolve(words)
+    if launch is None and any(w in heavy_run_gate.SAFE_FLAGS for w in words):
+        info = [w for w in words if w not in heavy_run_gate.SAFE_FLAGS]
+        if heavy_run_gate.resolve(info) is not None:  # --collect-only, --version, --help: no test runs
+            return sized(settings, 1, 'a run that only lists tests or prints help')
     if launch is None:
         return exclusive_weight(settings, 'a command that is not a known test runner')
     cwd = Path(cwd) if cwd is not None else None
