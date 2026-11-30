@@ -9,6 +9,7 @@ import pytest
 
 LOCK_ENV = 'ORION_HEAVY_LOCK'
 HELD_ENV = 'ORION_HEAVY_LOCK_HELD'
+HOME_ENV = 'ORION_RUN_HOME'
 
 
 @pytest.fixture(autouse=True)
@@ -18,3 +19,11 @@ def isolated_heavy_lock(monkeypatch, tmp_path_factory):
     monkeypatch.setenv(LOCK_ENV, str(lock))
     monkeypatch.delenv(HELD_ENV, raising=False)
     return lock
+
+
+@pytest.fixture(autouse=True)
+def isolated_run_home(monkeypatch, tmp_path_factory):
+    """An empty private home for orion-run's settings and telemetry."""
+    home = tmp_path_factory.mktemp('run-home')
+    monkeypatch.setenv(HOME_ENV, str(home))
+    return home
