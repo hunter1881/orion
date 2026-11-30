@@ -308,15 +308,15 @@ def test_ac7_xdist_auto_gets_the_granted_cpu_count(home, tmp_path):
 
 def test_ac7_an_xdist_value_set_by_the_caller_is_kept(home, tmp_path):
     folder = fake_pytest_dir(tmp_path)
-    env = dict(os.environ, PYTEST_XDIST_AUTO_NUM_WORKERS='7')
+    env = dict(os.environ, PYTEST_XDIST_AUTO_NUM_WORKERS='1')  # below the grant: kept (a value above it is capped)
     code, out, _err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder, env=env)
-    assert code == 0 and 'XDIST=7' in out
+    assert code == 0 and 'XDIST=1' in out
 
 
-def test_ac7_no_xdist_variable_for_a_fixed_worker_count_or_serial_mode(home, tmp_path):
+def test_ac7_fixed_worker_count_gets_the_cap_and_serial_mode_none(home, tmp_path):
     folder = fake_pytest_dir(tmp_path)
     code, out, _err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', '2', 'test_x.py'], cwd=folder)
-    assert code == 0 and 'XDIST=unset' in out
+    assert code == 0 and 'XDIST=2' in out  # every shared pytest run is capped (round-1 decision M2)
     serial_home = tmp_path / 'serial-home'
     serial_home.mkdir()
     code, out, _err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder,
@@ -480,3 +480,64 @@ def test_unusable_slots_folder_keeps_the_serial_wait_with_a_note(isolated_run_ho
     text = stream.getvalue()
     assert text.count('could not queue in the slots folder') == 1 and 'waiting for the heavy-run lock held by' in text
     first.kill()
+
+
+# ------------------------------------------------------------------------------------------------ R1 M2: xdist cap
+
+def xdist_seen(out):
+    return out.split('XDIST=', 1)[1].split()[0] if 'XDIST=' in out else 'no output'
+
+
+def test_m2a_cpu_override_with_xdist_auto_caps_the_workers(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    code, out, err = run_cli('--cpu', '1', command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder)
+    assert code == 0, err
+    assert xdist_seen(out) == '1', f'UNCAPPED XDIST with --cpu 1: child saw {xdist_seen(out)}'
+
+
+def test_m2b_ini_addopts_auto_is_weighed_and_capped(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    (folder / 'pytest.ini').write_text('[pytest]\naddopts = -n auto\n', encoding='utf-8')
+    code, out, err = run_cli(command=[PYTHON, '-m', 'pytest', 'test_x.py'], cwd=folder)
+    granted = max(1, BUDGET // 2)
+    assert code == 0, err
+    assert xdist_seen(out) == str(granted), f'UNCAPPED XDIST with ini addopts: child saw {xdist_seen(out)}'
+    assert telemetry_rows(home)[0]['cpu'] == granted
+
+
+def test_m2b_pytest_addopts_env_auto_is_capped(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    env = dict(os.environ, PYTEST_ADDOPTS='-n auto')
+    code, out, err = run_cli(command=[PYTHON, '-m', 'pytest', 'test_x.py'], cwd=folder, env=env)
+    assert code == 0, err
+    seen = xdist_seen(out)
+    assert seen == str(max(1, BUDGET // 2)), f'UNCAPPED XDIST with PYTEST_ADDOPTS: child saw {seen}'
+
+
+def test_m2c_equals_form_is_weighed(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    code, out, err = run_cli(command=[PYTHON, '-m', 'pytest', '-n=2', 'test_x.py'], cwd=folder)
+    assert code == 0, err
+    assert telemetry_rows(home)[0]['cpu'] == 2, f"WRONG SLOTS for -n=2: {telemetry_rows(home)[0]['cpu']}"
+
+
+def test_m2d_a_caller_value_above_the_grant_is_capped(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    env = dict(os.environ, PYTEST_XDIST_AUTO_NUM_WORKERS='64')
+    code, out, err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder, env=env)
+    assert code == 0, err
+    assert xdist_seen(out) == str(max(1, BUDGET // 2)), f'CALLER XDIST KEPT: child saw {xdist_seen(out)}'
+
+
+@pytest.mark.parametrize('value', ['0', '-3', 'many', ''])
+def test_m2d_an_invalid_caller_value_gets_the_grant(home, tmp_path, value):
+    folder = fake_pytest_dir(tmp_path)
+    env = dict(os.environ, PYTEST_XDIST_AUTO_NUM_WORKERS=value)
+    code, out, err = run_cli(command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder, env=env)
+    assert code == 0 and xdist_seen(out) == str(max(1, BUDGET // 2)), (out, err)
+
+
+def test_m2_exclusive_and_non_pytest_runs_are_not_capped(home, tmp_path):
+    folder = fake_pytest_dir(tmp_path)
+    code, out, err = run_cli('--exclusive', command=[PYTHON, '-m', 'pytest', '-n', 'auto', 'test_x.py'], cwd=folder)
+    assert code == 0 and xdist_seen(out) == 'unset', (out, err)

@@ -11,12 +11,24 @@ file can be synced between machines); a cpu_slots written by hand is clamped to 
 Weight of a run (`infer_weight`): the argv is parsed with the functions of heavy_run_gate (no second tokenizer). A full
 suite, `-m slow`, a heavy_commands match, an unknown command or a request above the budget is exclusive.
 
+pytest-xdist workers (round-1 finding M2): the -n value pytest will use is the LAST one in the ini addopts, then
+PYTEST_ADDOPTS, then the argv (pytest puts both addopts before the argv, and the last -n wins). Forms read: `-n K`,
+`-nK`, `-n=K`, `--numprocesses K`, `--numprocesses=K`, and short-flag clusters ending in n (`-xn 4`, `-xn4`). The ini
+file is the first one pytest would use (pytest.toml, .pytest.toml, pytest.ini, .pytest.ini, pyproject.toml with a
+[tool.pytest] or [tool.pytest.ini_options] table, tox.ini [pytest], setup.cfg [tool:pytest]), searched from the common
+folder of the path arguments (else the working folder) upward, or the file given by -c/--config-file. Best effort,
+standard library: TOML needs tomllib (Python 3.11+). An -n value that cannot be parsed, or addopts that cannot be read
+and mention -n or numprocesses, make the run exclusive (safe side). Weight.pytest marks a pytest run, so orion-run caps
+PYTEST_XDIST_AUTO_NUM_WORKERS at the granted slots for every shared pytest run.
+
 Python 3.9+, standard library only.
 """
+import configparser
 import json
 import math
 import os
 import re
+import shlex
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -54,6 +66,7 @@ class Weight:
     exclusive: bool
     xdist_auto: bool
     reason: str
+    pytest: bool = False  # the program is pytest: orion-run caps the xdist auto worker count at the granted slots
 
 
 # ---------------------------------------------------------------------------------------------------- settings
@@ -159,24 +172,186 @@ def sized(settings: Settings, cpu: int, reason: str, xdist_auto: bool = False) -
     return Weight(cpu, RAM_PER_CPU_GB * cpu, False, xdist_auto, reason)
 
 
+INVALID = 'invalid'  # an -n value that cannot be parsed (a pytest_workers result)
+SHORT_FLAGS = set('xqvslhV')  # pytest short options without a value: may come before n in a cluster
+SHORT_VALUE = set('kmpcoWrn')  # pytest short options that take a value (the rest of the cluster or the next word)
+CONFIG_FILES = ('pytest.toml', '.pytest.toml', 'pytest.ini', '.pytest.ini', 'pyproject.toml', 'tox.ini', 'setup.cfg')
+MENTIONS_N = re.compile(r'numprocesses|(?:^|[\s"\'\[,=])-[A-Za-z]*n(?![A-Za-z-])')
+UNREADABLE = object()  # addopts exist but cannot be read
+
+
+def _worker_value(value):
+    value = value[1:] if value.startswith('=') else value
+    if value in XDIST_AUTO:
+        return value
+    try:
+        return int(value)
+    except ValueError:
+        return INVALID
+
+
 def pytest_workers(args: list):
-    """The -n value of a pytest command line (int, 'auto', 'logical') or None when there is none."""
-    for k, arg in enumerate(args):
-        value = None
-        if arg in ('-n', '--numprocesses') and k + 1 < len(args):
-            value = args[k + 1]
-        elif arg.startswith('--numprocesses='):
-            value = arg.split('=', 1)[1]
-        elif arg.startswith('-n') and len(arg) > 2 and not arg.startswith('--'):
-            value = arg[2:]
-        if value is not None:
-            if value in XDIST_AUTO:
-                return value
-            try:
-                return int(value)
-            except ValueError:
-                return None
+    """The -n value pytest will use from `args` (the last one wins): an int, 'auto', 'logical', INVALID when it cannot
+    be parsed, or None when there is no -n."""
+    found = None
+    k = 0
+    while k < len(args):
+        arg = args[k]
+        nxt = args[k + 1] if k + 1 < len(args) else None
+        if arg == '--numprocesses':
+            found = _worker_value(nxt) if nxt is not None else INVALID
+            k += 2
+            continue
+        if arg.startswith('--numprocesses='):
+            found = _worker_value(arg.split('=', 1)[1])
+        elif arg.startswith('-') and not arg.startswith('--') and len(arg) > 1:
+            for pos, letter in enumerate(arg[1:], start=1):
+                if letter == 'n':
+                    rest = arg[pos + 1:]
+                    if rest:
+                        found = _worker_value(rest)
+                    else:
+                        found = _worker_value(nxt) if nxt is not None else INVALID
+                        k += 1
+                    break
+                if letter in SHORT_VALUE:
+                    if pos == len(arg) - 1:
+                        k += 1  # the value is the next word (-k EXPR, -m EXPR, -p NAME ...): never read as -n
+                    break
+                if letter not in SHORT_FLAGS:
+                    if 'n' in arg[pos:]:
+                        found = INVALID  # an unknown letter before n: cannot tell, safe side
+                    break
+        k += 1
+    return found
+
+
+def _split(text):
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return UNREADABLE if MENTIONS_N.search(text) else []
+
+
+def _toml_addopts(path, tables):
+    """addopts of the first of `tables` present in a TOML file: a list of words, None (no such table), UNREADABLE."""
+    text = path.read_text(encoding='utf-8', errors='replace')
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(text)
+    except Exception:  # noqa: BLE001 - no tomllib (3.9, 3.10) or a broken file
+        header = re.compile(r'^\s*\[\s*(%s)\s*\]' % '|'.join(re.escape(t) for t in tables), re.M)
+        if not header.search(text):
+            return None
+        return UNREADABLE if MENTIONS_N.search(text) else []
+    for table in tables:
+        node = data
+        for part in table.split('.'):
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            value = node.get('addopts', [])
+            if isinstance(value, str):
+                return _split(value)
+            if isinstance(value, list) and all(isinstance(v, str) for v in value):
+                return list(value)
+            return UNREADABLE if MENTIONS_N.search(str(value)) else []
     return None
+
+
+def _ini_addopts(path, sections, always):
+    text = path.read_text(encoding='utf-8', errors='replace')
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return UNREADABLE if MENTIONS_N.search(text) else ([] if always else None)
+    for section in sections:
+        if parser.has_section(section):
+            return _split(parser.get(section, 'addopts', fallback=''))
+    return [] if always else None
+
+
+def config_file_addopts(path: Path):
+    """addopts of one candidate file: words, None when the file does not count as pytest config, UNREADABLE."""
+    name = path.name
+    try:
+        if name in ('pytest.toml', '.pytest.toml'):
+            found = _toml_addopts(path, ('pytest',))
+            return [] if found is None else found
+        if name == 'pyproject.toml':
+            # ini_options first: that table also creates a tool.pytest table in the parsed data
+            return _toml_addopts(path, ('tool.pytest.ini_options', 'tool.pytest'))
+        if name in ('pytest.ini', '.pytest.ini'):
+            return _ini_addopts(path, ('pytest',), always=True)
+        if name == 'tox.ini':
+            return _ini_addopts(path, ('pytest',), always=False)
+        if name == 'setup.cfg':
+            return _ini_addopts(path, ('tool:pytest',), always=False)
+        return _ini_addopts(path, ('pytest', 'tool:pytest'), always=True)  # a -c file with another name
+    except OSError:
+        return UNREADABLE
+
+
+def _config_arg(args, cwd):
+    for k, arg in enumerate(args):
+        if arg in ('-c', '--config-file') and k + 1 < len(args):
+            return cwd / args[k + 1]
+        if arg.startswith('--config-file='):
+            return cwd / arg.split('=', 1)[1]
+    return None
+
+
+def _start_folder(args, cwd):
+    paths = []
+    for arg in args:
+        if arg.startswith('-'):
+            continue
+        candidate = cwd / arg.split('::', 1)[0]
+        try:
+            if candidate.exists():
+                paths.append(str(candidate.resolve()))
+        except (OSError, ValueError):
+            continue
+    if not paths:
+        return cwd
+    try:
+        common = Path(os.path.commonpath(paths))
+    except ValueError:  # different drives
+        return cwd
+    return common if common.is_dir() else common.parent
+
+
+def ini_addopts(args: list, cwd: Path):
+    """addopts of the config file pytest would use for `args` run in `cwd`: a list of words, or UNREADABLE."""
+    explicit = _config_arg(args, cwd)
+    if explicit is not None:
+        found = config_file_addopts(explicit)
+        return [] if found is None else found
+    folder = _start_folder(args, cwd)
+    for directory in (folder, *folder.parents):
+        for name in CONFIG_FILES:
+            path = directory / name
+            if path.is_file():
+                found = config_file_addopts(path)
+                if found is not None:
+                    return found
+    return []
+
+
+def effective_workers(args: list, cwd=None, environ=None):
+    """The -n pytest will use: ini addopts, then PYTEST_ADDOPTS, then argv; the last -n wins. INVALID when a value
+    cannot be parsed or addopts that mention -n cannot be read. cwd None skips the ini search."""
+    environ = os.environ if environ is None else environ
+    words = []
+    if cwd is not None:
+        from_ini = ini_addopts(args, Path(cwd))
+        if from_ini is UNREADABLE:
+            return INVALID
+        words += from_ini
+    from_env = _split(environ.get('PYTEST_ADDOPTS', ''))
+    if from_env is UNREADABLE:
+        return INVALID
+    return pytest_workers(words + from_env + list(args))
 
 
 def has_slow_marker(args: list) -> bool:
@@ -205,8 +380,9 @@ def is_package_test(name: str) -> bool:
     return bool(PACKAGE_TEST.match(name))
 
 
-def infer_weight(argv, settings: Settings, project_config, cwd=None) -> Weight:
-    """The weight of the command `argv` (the words after `--`). Anything not recognised is exclusive."""
+def infer_weight(argv, settings: Settings, project_config, cwd=None, environ=None) -> Weight:
+    """The weight of the command `argv` (the words after `--`). Anything not recognised is exclusive. `environ`
+    (default os.environ) gives PYTEST_ADDOPTS; `cwd` None skips the search for pytest's ini file."""
     words = list(argv)
     words = words[heavy_run_gate.command_position(words):]
     text = ' '.join(words)
@@ -221,19 +397,22 @@ def infer_weight(argv, settings: Settings, project_config, cwd=None) -> Weight:
     if launch is None:
         return exclusive_weight(settings, 'a command that is not a known test runner')
     cwd = Path(cwd) if cwd is not None else None
+    is_pytest = launch.name in ('pytest', 'py.test')
     if has_slow_marker(launch.args):
-        return exclusive_weight(settings, 'the slow tests')
+        return replace(exclusive_weight(settings, 'the slow tests'), pytest=is_pytest)
     if heavy_run_gate.is_full_suite(launch, config_list(project_config, 'heavy_tests'), cwd):
-        return exclusive_weight(settings, 'the full test suite')
-    if launch.name in ('pytest', 'py.test'):
-        return pytest_weight(launch.args, settings)
+        return replace(exclusive_weight(settings, 'the full test suite'), pytest=is_pytest)
+    if is_pytest:
+        return replace(pytest_weight(launch.args, settings, cwd, environ), pytest=True)
     if launch.name in HALF_RUNNERS or is_package_test(launch.name):
         return sized(settings, half_budget(settings), 'a targeted %s run' % launch.name)
     return exclusive_weight(settings, 'a %s run' % launch.name)
 
 
-def pytest_weight(args: list, settings: Settings) -> Weight:
-    workers = pytest_workers(args)
+def pytest_weight(args: list, settings: Settings, cwd=None, environ=None) -> Weight:
+    workers = effective_workers(args, cwd, environ)
+    if workers == INVALID:
+        return exclusive_weight(settings, 'a pytest -n value (argv, PYTEST_ADDOPTS or ini addopts) that cannot be read')
     if workers in XDIST_AUTO:
         return sized(settings, half_budget(settings), 'pytest with %s workers' % workers, xdist_auto=True)
     if workers is None or workers <= 1:

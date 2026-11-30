@@ -277,7 +277,7 @@ class InferWeightTest(unittest.TestCase):
         w = self.weight('pytest tests/test_a.py')
         self.assertIsInstance(w, Weight)
         self.assertEqual(w._fields if hasattr(w, '_fields') else tuple(w.__dataclass_fields__),
-                         ('cpu', 'ram_gb', 'exclusive', 'xdist_auto', 'reason'))
+                         ('cpu', 'ram_gb', 'exclusive', 'xdist_auto', 'reason', 'pytest'))
 
 
 class FourCoreMachineTest(TempCase):
@@ -339,6 +339,120 @@ class ApplyOverridesTest(unittest.TestCase):
                 with self.assertRaises(ValueError) as caught:
                     run_slots.apply_overrides(self.base(), settings=SETTINGS, **kwargs)
                 self.assertIn('--', str(caught.exception))
+
+
+class XdistWorkersTest(TempCase):
+    """Round-1 finding M2: every -n form, the ini addopts and PYTEST_ADDOPTS give the right weight; unreadable ->
+    exclusive."""
+
+    def weight(self, command, environ=None, cwd=None):
+        return run_slots.infer_weight(command.split(), SETTINGS, {}, cwd or self.project, environ or {})
+
+    def shape(self, command, **kwargs):
+        w = self.weight(command, **kwargs)
+        return w.cpu, w.exclusive, w.xdist_auto
+
+    def write(self, name, text, folder=None):
+        path = (folder or self.project) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def test_equals_and_cluster_forms(self):
+        cases = {'pytest -n=4 tests/a.py': (4, False, False), 'pytest -n=auto tests/a.py': (HALF, False, True),
+                 'pytest -xn 4 tests/a.py': (4, False, False), 'pytest -xn4 tests/a.py': (4, False, False),
+                 'pytest -vxn auto tests/a.py': (HALF, False, True), 'pytest --numprocesses=auto tests/a.py':
+                 (HALF, False, True), 'pytest -n 2 tests/a.py -n 3': (3, False, False),
+                 'pytest -rn tests/a.py': (1, False, False), 'pytest -k -n tests/a.py': (1, False, False)}
+        for command, want in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(self.shape(command), want, 'WRONG WORKERS for %s' % command)
+
+    def test_an_unparseable_value_is_exclusive(self):
+        for command in ('pytest -n abc tests/a.py', 'pytest tests/a.py -n', 'pytest -zn 4 tests/a.py',
+                        'pytest --numprocesses', 'pytest -n=x tests/a.py'):
+            with self.subTest(command=command):
+                self.assertEqual(self.shape(command), (BUDGET, True, False), 'NOT EXCLUSIVE for %s' % command)
+
+    def test_ini_addopts_of_each_file_kind(self):
+        files = {'pytest.ini': '[pytest]\naddopts = -q -n 4\n',
+                 '.pytest.ini': '[pytest]\naddopts = -n 4\n',
+                 'tox.ini': '[tox]\nenvlist = py\n[pytest]\naddopts = -n 4\n',
+                 'setup.cfg': '[metadata]\nname = x\n[tool:pytest]\naddopts =\n    -q\n    -n 4\n',
+                 'pyproject.toml': '[tool.pytest.ini_options]\naddopts = "-n 4"\n'}
+        for name, text in files.items():
+            with self.subTest(name=name):
+                path = self.write(name, text)
+                self.assertEqual(self.shape('pytest tests/a.py'), (4, False, False), 'ADDOPTS IGNORED in %s' % name)
+                path.unlink()
+
+    @unittest.skipIf(sys.version_info < (3, 11), 'tomllib needs Python 3.11')
+    def test_native_toml_tables(self):
+        self.write('pyproject.toml', '[tool.pytest]\naddopts = ["-n", "auto"]\n')
+        self.assertEqual(self.shape('pytest tests/a.py'), (HALF, False, True))
+        self.write('pytest.toml', '[pytest]\naddopts = ["-n", "3"]\n')
+        self.assertEqual(self.shape('pytest tests/a.py'), (3, False, False))  # pytest.toml comes first
+
+    def test_first_matching_file_wins_and_argv_wins_over_addopts(self):
+        self.write('pyproject.toml', '[tool.pytest.ini_options]\naddopts = "-n 4"\n')
+        self.write('pytest.ini', '[pytest]\n')  # always matches first, no addopts
+        self.assertEqual(self.shape('pytest tests/a.py'), (1, False, False))
+        (self.project / 'pytest.ini').unlink()
+        self.write('tox.ini', '[tox]\nenvlist = py\n')  # no [pytest]: does not match
+        self.assertEqual(self.shape('pytest tests/a.py'), (4, False, False))
+        self.assertEqual(self.shape('pytest -n 2 tests/a.py'), (2, False, False))
+
+    def test_search_goes_upward_and_follows_path_arguments(self):
+        self.write('pytest.ini', '[pytest]\naddopts = -n auto\n')
+        sub = self.project / 'pkg' / 'tests'
+        sub.mkdir(parents=True)
+        self.assertEqual(self.shape('pytest test_a.py', cwd=sub), (HALF, False, True))
+        elsewhere = Path(self._tmp.name) / 'elsewhere'
+        elsewhere.mkdir()
+        self.assertEqual(self.shape('pytest %s' % sub, cwd=elsewhere), (HALF, False, True))
+        self.assertEqual(self.shape('pytest tests/a.py', cwd=elsewhere), (1, False, False))
+
+    def test_config_file_option(self):
+        other = self.write('ci.ini', '[pytest]\naddopts = -n 3\n', Path(self._tmp.name) / 'cfg')
+        self.write('pytest.ini', '[pytest]\naddopts = -n 4\n')
+        self.assertEqual(self.shape('pytest -c %s tests/a.py' % other), (3, False, False))
+
+    def test_pytest_addopts_environment(self):
+        self.assertEqual(self.shape('pytest tests/a.py', environ={'PYTEST_ADDOPTS': '-n auto'}), (HALF, False, True))
+        self.write('pytest.ini', '[pytest]\naddopts = -n 4\n')
+        self.assertEqual(self.shape('pytest tests/a.py', environ={'PYTEST_ADDOPTS': '-n 3'}), (3, False, False))
+        self.assertEqual(self.shape('pytest -n 2 tests/a.py', environ={'PYTEST_ADDOPTS': '-n 3'}), (2, False, False))
+
+    def test_unreadable_addopts_that_mention_n_are_exclusive(self):
+        self.assertEqual(self.shape('pytest tests/a.py', environ={'PYTEST_ADDOPTS': '-n "auto'}), (BUDGET, True, False))
+        self.assertEqual(self.shape('pytest tests/a.py', environ={'PYTEST_ADDOPTS': '-q "x'}), (1, False, False))
+        self.write('tox.ini', '[pytest\naddopts = -n 4\n')
+        self.assertEqual(self.shape('pytest tests/a.py'), (BUDGET, True, False), 'BROKEN INI NOT EXCLUSIVE')
+
+    def test_pyproject_without_tomllib_is_read_by_text(self):
+        self.write('pyproject.toml', '[tool.pytest.ini_options]\naddopts = "-n 4"\n')
+        real_import = __import__
+
+        def no_tomllib(name, *args, **kwargs):
+            if name == 'tomllib':
+                raise ImportError('no tomllib')
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch('builtins.__import__', side_effect=no_tomllib):
+            self.assertEqual(self.shape('pytest tests/a.py'), (BUDGET, True, False))
+            self.write('pyproject.toml', '[tool.pytest.ini_options]\naddopts = "-q"\n')
+            self.assertEqual(self.shape('pytest tests/a.py'), (1, False, False))
+            self.write('pyproject.toml', '[tool.black]\nline-length = 120\n')  # no pytest table: does not match
+            self.write('setup.cfg', '[tool:pytest]\naddopts = -n 3\n')
+            self.assertEqual(self.shape('pytest tests/a.py'), (3, False, False))
+
+    def test_pytest_flag_marks_every_pytest_run(self):
+        self.assertTrue(self.weight('pytest tests/a.py').pytest)
+        self.assertTrue(self.weight('pytest -n 4 tests/a.py').pytest)
+        self.assertTrue(self.weight('python -m pytest -m slow tests/a.py').pytest)
+        self.assertFalse(self.weight('vitest src/a.test.ts').pytest)
+        w = run_slots.apply_overrides(self.weight('pytest -n auto tests/a.py'), cpu=2, settings=SETTINGS)
+        self.assertTrue(w.pytest and not w.exclusive and w.cpu == 2)
 
 
 if __name__ == '__main__':

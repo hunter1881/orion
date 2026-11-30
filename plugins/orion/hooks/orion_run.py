@@ -456,11 +456,16 @@ def project_dir():
 
 
 def slots_child_env(weight):
-    """The child's environment in slots mode: names this run as the holder, and gives pytest-xdist the granted count."""
+    """The child's environment in slots mode: names this run as the holder and, for every shared pytest run, caps the
+    xdist auto worker count at the granted slots (min of a valid caller value and the grant; round-1 finding M2)."""
     env = dict(os.environ)
     env[HELD_ENV] = str(os.getpid())
-    if weight.xdist_auto and XDIST_ENV not in env:
-        env[XDIST_ENV] = str(weight.cpu)
+    if (getattr(weight, 'pytest', False) or weight.xdist_auto) and not weight.exclusive:
+        current = env.get(XDIST_ENV, '').strip()
+        cap = weight.cpu
+        if current.isdigit() and int(current) >= 1:
+            cap = min(cap, int(current))
+        env[XDIST_ENV] = str(cap)
     return env
 
 
