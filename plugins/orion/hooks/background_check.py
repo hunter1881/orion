@@ -114,9 +114,24 @@ AUTH_NAME = re.compile(r'auth', re.IGNORECASE)  # a header whose value starts wi
 _SCHEMES = r'(?:basic|bearer|digest|negotiate|ntlm|token)'
 SCHEME = re.compile(r'[\s\x22\x27\\`]*' + _SCHEMES + r'\s+', re.IGNORECASE)
 SCHEME_WORD = re.compile(_SCHEMES, re.IGNORECASE)
-MYSQL = re.compile(r'\b(?:mysql|mariadb)\w*(?:\.exe)?\b', re.IGNORECASE)
-MYSQL_P = re.compile(r'(?:^|(?<=[\s\x22\x27\\`]))-p')  # after mysql; case-sensitive: -P is the port
-SSHPASS = re.compile(r'\bsshpass(?:\.exe)?\b', re.IGNORECASE)  # its -p takes the password: `-p VALUE` and `-pVALUE`
+# Program-specific secret options: an option is a secret ONLY after its program, never globally (`docker run -p 8080:80`
+# and `mysql -P 3306` stay readable). (program pattern, option names, space form `-p VALUE`, glued form `-pVALUE`,
+# only a value shaped name:secret). A program's options are looked for after its first appearance in the text.
+OPTION_RULES = (
+    (re.compile(r'\bsshpass(?:\.exe)?\b', re.IGNORECASE), ('-p',), True, True, False),
+    (re.compile(r'\b(?:mysql|mariadb)\w*(?:\.exe)?\b', re.IGNORECASE), ('-p',), False, True, False),  # -P is the port; `-p db` is a prompt and a database, so glued only
+    (re.compile(r'\bredis-cli(?:\.exe)?\b', re.IGNORECASE), ('-a',), True, False, False),
+    (re.compile(r'\bdocker(?:\.exe)?\s+login\b', re.IGNORECASE), ('-p',), True, False, False),
+    (re.compile(r'\bcurl(?:\.exe)?\b', re.IGNORECASE), ('-u', '--user', '--proxy-user'), True, True, False),
+    (re.compile(r'(?:)'), ('--user', '--basic', '--proxy-user'), True, False, True),  # any tool: --user me:SECRET
+)
+NET_USE = re.compile(r'\bnet(?:\.exe)?\s+use\b', re.IGNORECASE)  # net use [device] \\server\share PASSWORD [/user:x]
+TOKEN_PREFIX = re.compile(  # well-known token shapes; the whole run up to a blank or quote is hidden
+    r'(?<![\w-])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]{8,}'
+    r'|sk-[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{12,})[^\s\x22\x27`]*')
+WEBHOOK_URL = re.compile(  # https://hooks.example.com/... or .../hooks|webhook(s)|services/...: long path segments are tokens
+    r'(?://hooks\.[^\s\x22\x27/]*|/(?:hooks|webhooks?|services)(?=/))((?:/[^\s\x22\x27/?#]*)+)')
+WEBHOOK_TOKEN = re.compile(r'(?<=/)[\w-]{12,}(?=[/?#\s\x22\x27]|$)')
 MAX_NEXT_WORDS = 3  # a space form may skip a lone '=' or ':' word and a scheme word before its value
 REDACT_URL_USER = re.compile(r'(\w+://)[^/\s@]+@')
 REDACT_URL_QUERY = re.compile(r'([?&][^=&\s]+)=[^&\s\x22\x27]*')
@@ -622,7 +637,51 @@ def is_secret_name(name: str, following: str = '') -> bool:
     return len(bare) < len(name) or bool(SHORT_COMPOUND.search(words_)) or following in ('=', ':')
 
 
-def _reading_masks(text: str, d: Dialect, names: list, dash_p: list) -> list:
+def _option_pattern(options: tuple, glued: bool):
+    """An option name after a blank, a quote or an escape (not inside another word); without the glued form it must be
+    followed by a blank, a quote, `=` or the end."""
+    before = r'(?:^|(?<=[\s\x22\x27\\`]))'
+    names_ = '|'.join(re.escape(o) for o in sorted(options, key=len, reverse=True))
+    return re.compile(before + '(?:' + names_ + ')' + ('' if glued else r'(?=[\s\x22\x27=]|$)'))
+
+
+def _option_masks(text: str, ws: list, starts: list, p: int, e: int, spaced: bool, glued: bool, colon: bool) -> list:
+    """Mask for the value of a program option whose name spans text[p:e]: `--opt=VALUE`, `-pVALUE`, the next word (`-p
+    VALUE`), or inside a quoted nested command the next blank-free run."""
+    j = bisect.bisect_right(starts, p) - 1
+    if j < 0 or p >= ws[j].end:
+        return []
+    end, _ = _value_end(ws[j], e)
+    found = []
+    if e < end and text[e] == '=':
+        found = [(e + 1, end)] if e + 1 < end else []
+    elif not _has_content(text, e, end):  # a lone option: the next word
+        found = _next_value(text, ws, j, False) if spaced else []
+    elif spaced and text[e].isspace():  # inside a quoted nested command: the next blank-free run
+        v = e
+        while v < end and text[v].isspace():
+            v += 1
+        k = v
+        while k < end and not text[k].isspace():
+            k += 1
+        found = [(v, k)] if v < k else []
+    elif glued:
+        found = [(e, end)]
+    return [(a, b) for a, b in found if not colon or 0 < text.find(':', a, b) < b - 1]
+
+
+def _net_use_masks(text: str, ws: list, after: int) -> list:
+    """`net use [device:] UNC-path PASSWORD`: the word after the UNC path (a leading backslash), unless a switch."""
+    cores = [(w, text[w.start:w.end].strip(chr(34) + chr(39))) for w in ws if w.start >= after]
+    for i, (_, core) in enumerate(cores):
+        if core.startswith(BACKSLASH):  # a UNC path; one backslash too, as logs and probes often drop one
+            if i + 1 < len(cores) and cores[i + 1][1] and cores[i + 1][1][0] not in '/-':
+                return [(cores[i + 1][0].start, cores[i + 1][0].end)]
+            return []
+    return []
+
+
+def _reading_masks(text: str, d: Dialect, names: list, opts: list, net_after: Optional[int]) -> list:
     ws = words(text, d)
     starts = [w.start for w in ws]
     masks = []
@@ -630,23 +689,10 @@ def _reading_masks(text: str, d: Dialect, names: list, dash_p: list) -> list:
         j = bisect.bisect_right(starts, ns) - 1
         if j >= 0 and ns < ws[j].end:
             masks += _name_mask(text, ws, j, ne, auth)
-    for p, spaced in dash_p:  # mysql -pVALUE: the rest of the word; sshpass also `-p VALUE`
-        j = bisect.bisect_right(starts, p) - 1
-        if j >= 0 and p < ws[j].end:
-            end, _ = _value_end(ws[j], p + 2)
-            if spaced and not _has_content(text, p + 2, end):  # a lone -p: the next word
-                masks += _next_value(text, ws, j, False)
-            elif spaced and text[p + 2].isspace():  # inside a quoted nested command: the next blank-free run
-                v = p + 2
-                while v < end and text[v].isspace():
-                    v += 1
-                e = v
-                while e < end and not text[e].isspace():
-                    e += 1
-                if v < e:
-                    masks.append((v, e))
-            elif p + 2 < end:
-                masks.append((p + 2, end))
+    for p, e, spaced, glued, colon in opts:
+        masks += _option_masks(text, ws, starts, p, e, spaced, glued, colon)
+    if net_after is not None:
+        masks += _net_use_masks(text, ws, net_after)
     return masks
 
 
@@ -669,15 +715,20 @@ def redact(text: str) -> str:
     names = [(m.start(), m.end(), bool(AUTH_NAME.search(m.group()))) for m in NAME.finditer(text)
              if SECRET_NAME.search(m.group()) or PASS_FLAG.fullmatch(m.group())
              or is_secret_name(m.group(), text[m.end():m.end() + 8].lstrip(NAME_END_SKIP)[:1])]
-    first_mysql = MYSQL.search(text)
-    dash_p = [(m.start(), False) for m in MYSQL_P.finditer(text, first_mysql.end())] if first_mysql else []
-    first_sshpass = SSHPASS.search(text)
-    if first_sshpass:
-        dash_p += [(m.start(), True) for m in MYSQL_P.finditer(text, first_sshpass.end())]
+    opts = []
+    for program, options, spaced, glued, colon in OPTION_RULES:
+        first = program.search(text)
+        if first:
+            pattern = _option_pattern(options, glued)
+            opts += [(m.start(), m.end(), spaced, glued, colon) for m in pattern.finditer(text, first.end())]
+    net = NET_USE.search(text)
     masks = [(m.end(1), m.end() - 1) for m in REDACT_URL_USER.finditer(text)]
     masks += [(m.end(1) + 1, m.end()) for m in REDACT_URL_QUERY.finditer(text)]
+    masks += [(m.start(), m.end()) for m in TOKEN_PREFIX.finditer(text)]
+    for hook in WEBHOOK_URL.finditer(text):
+        masks += [(hook.start(1) + t.start(), hook.start(1) + t.end()) for t in WEBHOOK_TOKEN.finditer(hook.group(1))]
     for d in DIALECTS:
-        masks += _reading_masks(text, d, names, dash_p)
+        masks += _reading_masks(text, d, names, opts, net.end() if net else None)
     out, pos = [], 0
     for a, b in _merge(masks):
         out.append(text[pos:a])

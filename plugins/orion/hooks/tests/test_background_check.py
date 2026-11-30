@@ -1558,3 +1558,82 @@ def test_parent_age_is_kept_for_ancestry_when_owners_differ(monkeypatch):
     if parent is None or parent.age_s is None:
         pytest.skip('the parent of this test run is gone or protected')
     assert parent.cmd is None and parent.age_s > 0
+
+
+# ---------------------------------------------------------------- audit round 2: program options, token prefixes, URLs
+
+C1_SECRET = 'QZhunt3r7Value'
+C1_FORMS = [  # (id, command with %s for the value): everyday forms of a secret with no secret name in the text
+    ('redis-a', 'redis-cli -h host -a %s ping'),
+    ('redis-a-nested', 'bash -c "redis-cli -a %s ping"'),
+    ('docker-login-p', 'docker login -u me -p %s registry.example.com'),
+    ('docker-login-p-quoted', 'docker login -u me -p "%s" registry.example.com'),
+    ('docker-login-password', 'docker login -u me --password %s registry.example.com'),
+    ('docker-login-password-equals', 'docker login --password=%s registry.example.com'),
+    ('mysql-glued', 'mysql -h host -u root -p%s db'),
+    ('mysqldump-glued', 'mysqldump -u root -p%s db'),
+    ('mariadb-glued', 'mariadb -p%s'),
+    ('curl-u', 'curl -u me:%s https://example.com'),
+    ('curl-u-glued', 'curl -ume:%s https://example.com'),
+    ('curl-user', 'curl --user me:%s https://example.com'),
+    ('curl-user-equals', 'curl --user=me:%s https://example.com'),
+    ('curl-proxy-user', 'curl --proxy-user me:%s https://example.com'),
+    ('any-tool-user-colon', 'python x.py --user me:%s'),
+    ('any-tool-basic', 'python x.py --basic me:%s'),
+    ('net-use', 'net use Z: \\\\srv\\share %s /user:me'),
+    ('net-use-no-device', 'net use \\\\srv\\share %s'),
+    ('github-pat-classic', 'python x.py ghp_%s'),
+    ('github-oauth', 'python x.py gho_%s'),
+    ('github-server', 'python x.py ghs_%s'),
+    ('github-fine-grained', 'python x.py github_pat_%s'),
+    ('gitlab', 'python x.py glpat-%s'),
+    ('slack-bot', 'python x.py xoxb-%s'),
+    ('slack-user', 'python x.py xoxp-%s'),
+    ('openai-style', 'python x.py sk-%sabcdefgh'),
+    ('aws-access-key-id', 'python x.py AKIAQZHUNT3R7VALUE'),
+    ('prefix-inside-assignment', 'python x.py --token-file=ghp_%s'),
+    ('url-userinfo', 'git clone https://me:%s@example.com/r.git'),
+    ('webhook-services', 'curl https://hooks.example.com/services/T0/B0/%s'),
+    ('webhook-hooks-path', 'curl https://example.com/hooks/%s'),
+    ('webhook-webhooks-path', 'curl https://example.com/api/webhooks/123/%s?wait=1'),
+]
+
+
+@pytest.mark.parametrize('form', [f for _, f in C1_FORMS], ids=[i for i, _ in C1_FORMS])
+def test_everyday_secret_forms_never_show_the_value(form):
+    value = 'QZHUNT3R7VALUE' if 'AKIA' in form else C1_SECRET
+    out = bc._flat(form % value if '%s' in form else form)
+    assert 'hunt3r7' not in out.lower() and 'QZhunt' not in out, f'SECRET SHOWN: {out}'
+    assert '***' in out
+
+
+C1_READABLE = [  # the same programs and shapes without a secret: nothing is hidden
+    'docker run -p 8080:80 img', 'docker login -u me registry.example.com', 'docker ps -a', 'docker run -d -p 5432:5432 db',
+    'mysql -h host -P 3306 db', 'mysql -h host -u root -p db', 'mysql -h host -u root db', 'mysqldump --single-transaction db',
+    'redis-cli -h host -p 6379 ping', 'redis-cli -n 2 get key1'.replace('key1', 'k1'), 'ls -a', 'ssh -p 2222 host',
+    'curl -I https://example.com', 'curl -s -o out.txt https://example.com', 'python x.py --user me',
+    'python x.py --basic', 'python x.py --user=me', 'python x.py -p 8080 -a all', 'sshpass -e ssh host',
+    'net use Z: \\\\srv\\share', 'net use Z: \\\\srv\\share /persistent:yes', 'net use Z: /delete',
+    'python run.py risk-assessment-notes', 'python run.py task-12345678-abcdefgh', 'python run.py --sk-learn-extras-installed-ok',
+    'python run.py ghp_x', 'python run.py sk-short', 'python run.py AKIA', 'python run.py glpat-',
+    'curl https://hooks.example.com/services/T0/B0', 'curl https://example.com/hooks/list', 'curl https://example.com/services/api',
+    'curl https://example.com/path/to/resource/name', 'git clone https://example.com/r.git',
+]
+
+
+@pytest.mark.parametrize('cmd', C1_READABLE)
+def test_everyday_commands_without_a_secret_stay_readable(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+def test_program_options_are_tied_to_their_program():
+    assert bc.redact('docker run -p 8080:80 img') == 'docker run -p 8080:80 img'
+    assert 'secret1' not in bc.redact('docker login -u me -p secret1 host')
+    assert bc.redact('mysql -P 3306 -h x') == 'mysql -P 3306 -h x'  # -P (port) is not -p (password)
+    assert bc.redact('myscript.py -p 1234 -a 5') == 'myscript.py -p 1234 -a 5'  # no program, no secret option
+    assert bc.redact('redis-cli -p 6379') == 'redis-cli -p 6379'
+
+
+def test_url_userinfo_hides_the_whole_userinfo():
+    out = bc.redact('git clone https://me:QZpw9@example.com/r.git')
+    assert 'QZpw9' not in out and out.endswith('@example.com/r.git')
