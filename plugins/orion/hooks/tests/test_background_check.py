@@ -1401,3 +1401,239 @@ def test_an_ordinary_secret_keeps_the_next_argument_readable():
                 if 'QZ' in out or '--name visible' not in out:
                     lost.append(out)
     assert not lost, lost[:3]
+
+
+# ---------------------------------------------------------------- audit round: secret-name family (Fable M4) and owner (P2)
+# Every command below is the a03 probe's (full-audit-fable) or a boundary case. The value is fictitious.
+
+M4_SECRET = 'QZhunt3r7'
+M4_FORMS = [  # (id, command with %s for the value): a secret name outside SECRET_MARKERS, or a bracket or prefix before the value
+    ('passphrase-space', 'python deploy.py --passphrase %s'),
+    ('passphrase-equals', 'python deploy.py --passphrase=%s'),
+    ('gpg-passphrase', 'gpg --batch --passphrase %s -c f'),
+    ('openssl-passin', 'openssl rsa -passin pass:%s -in k.pem'),
+    ('openssl-passout', 'openssl rsa -passout pass:%s -in k.pem'),
+    ('openssl-pass', 'openssl enc -aes256 -pass pass:%s'),
+    ('pass-prefix-alone', 'tool --opt pass:%s --next'),
+    ('sshpass-p-space', 'sshpass -p %s ssh host'),
+    ('sshpass-p-glued', 'sshpass -p%s ssh host'),
+    ('sshpass-p-quoted', 'sshpass -p "%s" ssh host'),
+    ('sshpass-nested', 'bash -c "sshpass -p %s ssh host"'),
+    ('pw', 'python run.py --pw %s'),
+    ('pin', 'python run.py --pin %s'),
+    ('pin-equals', 'python run.py --pin=%s'),
+    ('otp', 'python run.py --otp %s'),
+    ('jwt', 'python run.py --jwt %s'),
+    ('jwt-env', 'JWT=%s python run.py'),
+    ('cookie-option', 'python run.py --cookie session=%s'),
+    ('cookie-header', 'python run.py -H "Cookie: sid=%s"'),
+    ('set-cookie-header', 'curl -H "Set-Cookie: a=%s" u'),
+    ('session-id', 'python run.py --session-id %s'),
+    ('sessionid-env', 'SESSIONID=%s python run.py'),
+    ('sid', 'python run.py --sid %s'),
+    ('sas', 'python run.py --sas %s'),
+    ('signature', 'python run.py --signature %s'),
+    ('psk', 'python x.py --psk %s'),
+    ('private', 'python run.py --private %s'),
+    ('salt', 'python x.py --salt %s'),
+    ('seed', 'python x.py --seed %s'),
+    ('license', 'python x.py --license %s'),
+    ('pfx-pass', 'python x.py --pfx-pass %s'),
+    ('camel-case-pin', 'python x.py --userPin %s'),
+    ('compound-env-pin', 'DB_PIN=%s python x.py'),
+    ('dict-bracket', "python -c \"import os; os.environ['API_TOKEN']='%s'\""),
+    ('dict-bracket-spaced', "python -c \"d['pin'] = '%s'\""),
+]
+
+
+@pytest.mark.parametrize('form', [f for _, f in M4_FORMS], ids=[i for i, _ in M4_FORMS])
+def test_secret_name_family_never_shows_the_value(form):
+    out = bc._flat(form % M4_SECRET)
+    assert M4_SECRET not in out, f'SECRET SHOWN: {out}'
+    assert '***' in out
+
+
+A03_SECRET = 'hunter2SECRET'  # the a03 probe's own value contains "secret", which masks the word after it
+A03_NAMED = [  # the a03 forms that carry a secret name
+    'python deploy.py --passphrase %s', 'python deploy.py --passphrase=%s', 'gpg --batch --passphrase %s -c f',
+    'openssl rsa -passin pass:%s -in k.pem', 'sshpass -p %s ssh host', 'python run.py --pw %s', 'python run.py --pin %s',
+    'python run.py --cookie session=%s', 'python run.py --sas %s', 'python run.py --signature %s',
+    'python run.py --private %s', 'python run.py --jwt %s', 'python run.py --otp %s', 'python run.py --session-id %s',
+    'python run.py -H "Cookie: sid=%s"', "python -c \"import os; os.environ['API_TOKEN']='%s'\"", 'python x.py --salt %s',
+    'python x.py --psk %s', 'python x.py --seed %s', 'python x.py --license %s', 'python x.py --pfx-pass %s',
+]
+
+
+@pytest.mark.parametrize('form', A03_NAMED)
+def test_a03_forms_with_a_secret_name_hide_the_value(form):
+    assert A03_SECRET not in bc._flat(form % A03_SECRET), f'SECRET SHOWN: {form}'
+
+
+NOT_SECRET_NAMES = [  # words that only CONTAIN a secret word, a bare word and a different last word: stay readable
+    'python run.py --passthrough keep', 'python run.py --bypass keep', 'ping keep', 'python run.py --pinned keep',
+    'python run.py --compass keep', 'python sessions.py keep', 'python session_start.py keep', 'python test_session.py keep',
+    'python run.py --cookies.txt keep', 'python run.py cookies.txt keep', 'echo pass keep', 'python run.py pin keep',
+    'python run.py --pin-count keep', 'python run.py --sidecar keep', 'python run.py --sigma keep',
+    'python run.py --passed keep', 'python run.py --salted keep', 'python run.py --license-file keep',
+    'python run.py --opinion keep', 'python run.py --pinyin keep', 'sshpass -e ssh host', 'python run.py session keep',
+    'python run.py --seeded keep',
+]
+
+
+@pytest.mark.parametrize('cmd', NOT_SECRET_NAMES)
+def test_words_that_merely_contain_a_secret_word_stay_readable(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+@pytest.mark.parametrize('name,following,expected', [
+    ('--pin', ' ', True), ('-pin', ' ', True), ('pin', '=', True), ('pass', ':', True), ('pass', ' ', False),
+    ('pin', ' ', False), ('DB_PIN', ' ', True), ('userPin', ' ', True), ('--passphrase', ' ', True),
+    ('passphrase', ' ', True), ('ssl_passphrase', ' ', True), ('passphrases', ' ', False), ('--passthrough', ' ', False),
+    ('ping', '=', False), ('--session', ' ', True), ('session', ' ', False), ('--session-id', ' ', True),
+    ('sessions', '=', False), ('--cookie', ' ', True), ('cookies.txt', ' ', False), ('bypass', ':', False),
+])
+def test_secret_name_boundary(name, following, expected):
+    assert bc.is_secret_name(name, following) is expected
+
+
+# ---------------------------------------------------------------- P2: Windows reads only the current user's processes
+
+windows_only = pytest.mark.skipif(os.name != 'nt', reason='the Windows process reader')
+
+
+@windows_only
+def test_current_process_owner_is_verifiable():
+    sid = bc.windows_owner_sid(os.getpid())
+    assert isinstance(sid, bytes) and len(sid) >= 8 and sid[0] == 1  # SID revision 1
+
+
+@windows_only
+def test_owner_of_a_pid_nobody_has_is_none():
+    assert bc.windows_owner_sid(999999) is None
+
+
+@windows_only
+def test_owner_of_my_own_child_equals_mine():
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    try:
+        assert bc.windows_owner_sid(child.pid) == bc.windows_owner_sid(os.getpid())
+    finally:
+        child.kill()
+        child.wait()
+
+
+@windows_only
+def test_command_lines_of_another_owner_are_not_read(monkeypatch):
+    me = os.getpid()
+    monkeypatch.setattr(bc, 'windows_owner_sid', lambda pid: b'mine' if pid == me else b'other', raising=False)
+    procs = bc.windows_processes()
+    mine = next(p for p in procs if p.pid == me)
+    assert mine.cmd, 'the current process must still be read'
+    leaked = [p.pid for p in procs if p.pid != me and p.cmd is not None]
+    assert leaked == [], f'COMMAND LINE OF ANOTHER OWNER READ: {leaked[:5]}'
+
+
+@windows_only
+def test_command_lines_of_unverifiable_owners_are_not_read(monkeypatch):
+    me = os.getpid()
+    monkeypatch.setattr(bc, 'windows_owner_sid', lambda pid: b'mine' if pid == me else None, raising=False)
+    procs = bc.windows_processes()
+    assert [p.pid for p in procs if p.pid != me and p.cmd is not None] == []
+    assert next(p for p in procs if p.pid == me).cmd
+
+
+@windows_only
+def test_nothing_is_read_when_the_current_owner_is_unknown(monkeypatch):
+    monkeypatch.setattr(bc, 'windows_owner_sid', lambda pid: None, raising=False)
+    procs = bc.windows_processes()
+    assert procs and [p.pid for p in procs if p.cmd is not None] == []
+
+
+@windows_only
+def test_parent_age_is_kept_for_ancestry_when_owners_differ(monkeypatch):
+    me = os.getpid()
+    monkeypatch.setattr(bc, 'windows_owner_sid', lambda pid: b'mine' if pid == me else b'other', raising=False)
+    procs = {p.pid: p for p in bc.windows_processes()}
+    parent = procs.get(procs[me].ppid)
+    if parent is None or parent.age_s is None:
+        pytest.skip('the parent of this test run is gone or protected')
+    assert parent.cmd is None and parent.age_s > 0
+
+
+# ---------------------------------------------------------------- audit round 2: program options, token prefixes, URLs
+
+C1_SECRET = 'QZhunt3r7Value'
+C1_FORMS = [  # (id, command with %s for the value): everyday forms of a secret with no secret name in the text
+    ('redis-a', 'redis-cli -h host -a %s ping'),
+    ('redis-a-nested', 'bash -c "redis-cli -a %s ping"'),
+    ('docker-login-p', 'docker login -u me -p %s registry.example.com'),
+    ('docker-login-p-quoted', 'docker login -u me -p "%s" registry.example.com'),
+    ('docker-login-password', 'docker login -u me --password %s registry.example.com'),
+    ('docker-login-password-equals', 'docker login --password=%s registry.example.com'),
+    ('mysql-glued', 'mysql -h host -u root -p%s db'),
+    ('mysqldump-glued', 'mysqldump -u root -p%s db'),
+    ('mariadb-glued', 'mariadb -p%s'),
+    ('curl-u', 'curl -u me:%s https://example.com'),
+    ('curl-u-glued', 'curl -ume:%s https://example.com'),
+    ('curl-user', 'curl --user me:%s https://example.com'),
+    ('curl-user-equals', 'curl --user=me:%s https://example.com'),
+    ('curl-proxy-user', 'curl --proxy-user me:%s https://example.com'),
+    ('any-tool-user-colon', 'python x.py --user me:%s'),
+    ('any-tool-basic', 'python x.py --basic me:%s'),
+    ('net-use', 'net use Z: \\\\srv\\share %s /user:me'),
+    ('net-use-no-device', 'net use \\\\srv\\share %s'),
+    ('github-pat-classic', 'python x.py ghp_%s'),
+    ('github-oauth', 'python x.py gho_%s'),
+    ('github-server', 'python x.py ghs_%s'),
+    ('github-fine-grained', 'python x.py github_pat_%s'),
+    ('gitlab', 'python x.py glpat-%s'),
+    ('slack-bot', 'python x.py xoxb-%s'),
+    ('slack-user', 'python x.py xoxp-%s'),
+    ('openai-style', 'python x.py sk-%sabcdefgh'),
+    ('aws-access-key-id', 'python x.py AKIAQZHUNT3R7VALUE'),
+    ('prefix-inside-assignment', 'python x.py --token-file=ghp_%s'),
+    ('url-userinfo', 'git clone https://me:%s@example.com/r.git'),
+    ('webhook-services', 'curl https://hooks.example.com/services/T0/B0/%s'),
+    ('webhook-hooks-path', 'curl https://example.com/hooks/%s'),
+    ('webhook-webhooks-path', 'curl https://example.com/api/webhooks/123/%s?wait=1'),
+]
+
+
+@pytest.mark.parametrize('form', [f for _, f in C1_FORMS], ids=[i for i, _ in C1_FORMS])
+def test_everyday_secret_forms_never_show_the_value(form):
+    value = 'QZHUNT3R7VALUE' if 'AKIA' in form else C1_SECRET
+    out = bc._flat(form % value if '%s' in form else form)
+    assert 'hunt3r7' not in out.lower() and 'QZhunt' not in out, f'SECRET SHOWN: {out}'
+    assert '***' in out
+
+
+C1_READABLE = [  # the same programs and shapes without a secret: nothing is hidden
+    'docker run -p 8080:80 img', 'docker login -u me registry.example.com', 'docker ps -a', 'docker run -d -p 5432:5432 db',
+    'mysql -h host -P 3306 db', 'mysql -h host -u root -p db', 'mysql -h host -u root db', 'mysqldump --single-transaction db',
+    'redis-cli -h host -p 6379 ping', 'redis-cli -n 2 get key1'.replace('key1', 'k1'), 'ls -a', 'ssh -p 2222 host',
+    'curl -I https://example.com', 'curl -s -o out.txt https://example.com', 'python x.py --user me',
+    'python x.py --basic', 'python x.py --user=me', 'python x.py -p 8080 -a all', 'sshpass -e ssh host',
+    'net use Z: \\\\srv\\share', 'net use Z: \\\\srv\\share /persistent:yes', 'net use Z: /delete',
+    'python run.py risk-assessment-notes', 'python run.py task-12345678-abcdefgh', 'python run.py --sk-learn-extras-installed-ok',
+    'python run.py ghp_x', 'python run.py sk-short', 'python run.py AKIA', 'python run.py glpat-',
+    'curl https://hooks.example.com/services/T0/B0', 'curl https://example.com/hooks/list', 'curl https://example.com/services/api',
+    'curl https://example.com/path/to/resource/name', 'git clone https://example.com/r.git',
+]
+
+
+@pytest.mark.parametrize('cmd', C1_READABLE)
+def test_everyday_commands_without_a_secret_stay_readable(cmd):
+    assert bc.redact(cmd) == cmd
+
+
+def test_program_options_are_tied_to_their_program():
+    assert bc.redact('docker run -p 8080:80 img') == 'docker run -p 8080:80 img'
+    assert 'secret1' not in bc.redact('docker login -u me -p secret1 host')
+    assert bc.redact('mysql -P 3306 -h x') == 'mysql -P 3306 -h x'  # -P (port) is not -p (password)
+    assert bc.redact('myscript.py -p 1234 -a 5') == 'myscript.py -p 1234 -a 5'  # no program, no secret option
+    assert bc.redact('redis-cli -p 6379') == 'redis-cli -p 6379'
+
+
+def test_url_userinfo_hides_the_whole_userinfo():
+    out = bc.redact('git clone https://me:QZpw9@example.com/r.git')
+    assert 'QZpw9' not in out and out.endswith('@example.com/r.git')
