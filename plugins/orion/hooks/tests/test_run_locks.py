@@ -753,3 +753,47 @@ def test_sweep_needs_the_admission_lock(slots):
     slots.mkdir(parents=True)
     with pytest.raises(RuntimeError):
         run_locks.sweep_markers(slots)
+
+
+# ------------------------------------------------------------------------------------------------ boundaries (round 1)
+
+def _info_of_json_size(size):
+    info = {'x': 'y' * (size - len('{"x":""}'))}
+    assert len(json.dumps(info, separators=(',', ':')).encode('utf-8')) == size
+    return info
+
+
+def test_ticket_info_of_exactly_the_limit_is_accepted_and_read_back_one_more_byte_is_refused(slots):
+    # Mutants `len(payload) > INFO_READ_MAX` -> `>=` and `len(raw) <= INFO_READ_MAX` -> `<`.
+    info = _info_of_json_size(run_locks.INFO_READ_MAX)
+    with Ticket.create(slots, info=info):
+        with admission(slots):
+            assert [t.info for t in live_tickets(slots)] == [info]
+    for size, expected in ((run_locks.INFO_READ_MAX, True), (run_locks.INFO_READ_MAX + 1, False)):
+        wanted = _info_of_json_size(size)
+        fd = run_locks.open_lock_file(slots / 'probe')  # the reader itself, on bytes written by anyone
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, b'\0' + json.dumps(wanted, separators=(',', ':')).encode('utf-8'))
+            assert run_locks._read_info(fd) == (wanted if expected else {})
+        finally:
+            os.close(fd)
+    with pytest.raises(ValueError, match='limit is 4096'):
+        Ticket.create(slots, info=_info_of_json_size(run_locks.INFO_READ_MAX + 1))
+
+
+def test_admission_gives_up_when_the_time_is_exactly_up(slots):
+    # Mutant `monotonic() >= deadline` -> `>`: at the deadline the wait ends at once, without one more sleep.
+    fd = run_locks.open_lock_file(slots / run_locks.ADMISSION_FILE)
+    try:
+        assert run_locks.try_exclusive(fd)
+        clock = iter([100.0, 100.0])  # the deadline is 100 + 0; the first check reads exactly 100
+        slept = []
+        with mock.patch.object(run_locks.time, 'monotonic', lambda: next(clock)), \
+                mock.patch.object(run_locks.time, 'sleep', slept.append):
+            with pytest.raises(run_locks.AdmissionTimeout):
+                with admission(slots, timeout=0):
+                    pass
+        assert slept == []
+    finally:
+        os.close(fd)

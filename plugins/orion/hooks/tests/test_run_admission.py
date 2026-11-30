@@ -586,3 +586,46 @@ def test_invalid_budget_is_rejected():
     with pytest.raises(ValueError):
         with acquire_slots(weight(1), settings(count=0), 'x', 0, 0.1, io.StringIO(), ram_reader=no_ram):
             pass
+
+
+# ------------------------------------------------------------------------------------------------ boundaries (round 1)
+
+def test_budget_of_one_admits_one_slot_run_and_a_second_waits():
+    # Mutant `count < 1` -> `count <= 1`: the default budget on a 1-2 CPU machine must still work.
+    with acquire(1, count=1):
+        assert 'CPU slots' in refused(1, count=1)
+    with acquire(1, count=1):  # and it frees up again
+        pass
+
+
+def _recent_file_with_size(directory, size, now):
+    run_locks.ensure_dir(directory)
+    body = json.dumps([{'pid': 1, 'ram_gb': 1.0, 'at': now - 1}]).encode('utf-8')
+    assert len(body) <= size
+    (directory / run_admission.RECENT_FILE).write_bytes(body + b' ' * (size - len(body)))
+
+
+def test_recent_file_is_read_at_exactly_the_limit_and_dropped_above_it():
+    # Mutant `len(raw) <= RECENT_READ_MAX` -> `<`: a valid file of exactly 65536 bytes is still read.
+    directory = run_locks.slots_dir()
+    now = 1_000_000.0
+    _recent_file_with_size(directory, run_admission.RECENT_READ_MAX, now)
+    assert run_admission.load_recent(directory, now) == [{'pid': 1, 'ram_gb': 1.0, 'at': now - 1}]
+    _recent_file_with_size(directory, run_admission.RECENT_READ_MAX + 1, now)
+    assert run_admission.load_recent(directory, now) == []
+
+
+def test_ticket_removed_by_hand_puts_every_other_ticket_ahead(monkeypatch):
+    # My ticket is missing from the listing: a ticket with a HIGHER number still counts as ahead of me (safe side),
+    # so a shared run waits behind an exclusive head instead of starting. (The `<` in `t.seq < self.ticket.seq` of the
+    # listed branch is an equivalent mutant: `others` never holds my own number.)
+    real = run_locks.live_tickets
+
+    def without_me(directory):
+        mine = real(directory)
+        stranger = run_locks.TicketInfo(mine[-1].seq + 5, mine[-1].path, {'exclusive': True, 'label': 'stranger'})
+        return [stranger]
+
+    monkeypatch.setattr(run_locks, 'live_tickets', without_me)
+    text = refused(1)
+    assert "behind 'stranger'" in text

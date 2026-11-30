@@ -127,6 +127,13 @@ class LoadSettingsTest(TempCase):
         self.assertEqual(len(s.notes), 1)
         self.assertIn('cpu_slots', s.notes[0])
 
+    def test_cpu_slots_equal_to_the_cpu_count_is_accepted_without_a_note(self):
+        # Mutant `value > maximum` -> `>=`: exactly the machine's CPUs is valid, not a clamp.
+        write_json(self.user_file, {'heavy_run_mode': 'slots', 'cpu_slots': 4})
+        with mock.patch('os.cpu_count', return_value=4):
+            s = self.load()
+        self.assertEqual((s.cpu_slots, s.notes), (4, ()))
+
     def test_unknown_cpu_count_means_one_slot_with_a_note(self):
         with mock.patch('os.cpu_count', return_value=None):
             s = self.load()
