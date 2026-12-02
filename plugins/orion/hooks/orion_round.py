@@ -11,14 +11,15 @@ fills what only the orchestrator knows:
 Each option replaces its field: to keep an earlier note, repeat it inside the new --note text.
 An agent has one row per round. The row changed is the agent's last one, or the one holding `--round N` when exactly
 one does (two rows with the same round for one agent are refused).
-The log is found as the hook finds it (CLAUDE_PROJECT_DIR, else the current folder; `rounds_log` in
-.claude/orion.json). Values are checked against fixed sets; an unknown agent id is refused. The file is rewritten
+The log is found as the hook finds it (CLAUDE_PROJECT_DIR, else the nearest ancestor of the current folder that holds
+the project's .claude/orion.json (a git worktree without its own file uses its main checkout's), else the current
+folder: see project_lookup; `rounds_log` in .claude/orion.json).
+Values are checked against fixed sets; an unknown agent id is refused. The file is rewritten
 atomically (temporary file + replace) under the same lock as the hook; every other record stays byte-identical, and
 nothing is written if the new text would not read back as the same records.
 Exit codes: 0 updated, 1 the log or the row cannot be used, 2 invalid arguments.
 """
 import argparse
-import os
 import re
 import sys
 import unicodedata
@@ -26,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script folder; this one is the plugin's own
 
+import project_lookup  # noqa: E402
 import rounds_log  # noqa: E402
 
 DESCRIPTION = ('Set the judgment fields of a rounds-log row, found by its agent id. '
@@ -192,7 +194,7 @@ def main(argv=None) -> int:
     except Invalid as exc:
         print(f'orion-round: {exc}', file=sys.stderr)
         return 2
-    project_dir = Path(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd())
+    project_dir = Path(project_lookup.find_project_dir())
     try:
         log = update(project_dir, agent_id, changes)
     except (rounds_log.LogError, OSError) as exc:

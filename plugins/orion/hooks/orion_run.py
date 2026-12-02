@@ -21,6 +21,10 @@ killed session left test workers and browser drivers behind. This command is the
 * Telemetry. One JSON line per run is appended to ~/.claude/state/orion-run.jsonl (ts, label, mode, cpu, ram_gb,
   exclusive, wait_s, run_s, exit). ORION_RUN_HOME replaces the home folder (settings file and telemetry; tests). A write
   error never fails the run.
+* Project file. The project's `.claude/orion.json` (heavy_commands, heavy_run_mode) is found by project_lookup:
+  CLAUDE_PROJECT_DIR, else the nearest ancestor of the current folder that holds one (never the user's own file in the
+  home folder; the walk ends at a `.git` folder or file; a git worktree without its own file uses its main checkout's),
+  else the current folder. Settings and project config share it.
 * Priority (R4). The command and every descendant run below normal priority: a Windows Job Object priority class
   (members cannot raise it), nice +10 on POSIX. Only CPU priority is lowered; disk I/O and memory are not covered.
 * Tree cleanup (R5). Windows: the command is created suspended inside a Job Object with KILL_ON_JOB_CLOSE, so the whole
@@ -482,7 +486,13 @@ def write_telemetry(row):
 # ---------------------------------------------------------------------------------------------- the two modes
 
 def project_dir():
-    return os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd()
+    """The project folder: CLAUDE_PROJECT_DIR, else the nearest ancestor of the current folder that holds the project's
+    `.claude/orion.json` (never the user's own file), else the current folder. See project_lookup."""
+    try:
+        import project_lookup
+        return project_lookup.find_project_dir()
+    except Exception:  # noqa: BLE001 - a lookup failure never stops a run
+        return os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd()
 
 
 def slots_child_env(weight):
@@ -540,10 +550,11 @@ def load_run_settings():
     try:
         import run_slots
         home = os.environ.get(HOME_ENV)
-        settings = run_slots.load_settings(project_dir(), home=home or None, total_ram_gb=total_ram_gb())
+        project = project_dir()  # once: the settings and the project config must come from the same folder
+        settings = run_slots.load_settings(project, home=home or None, total_ram_gb=total_ram_gb())
         for note in settings.notes:
             print(note, file=sys.stderr)
-        project_config = run_slots.read_json_file(Path(project_dir()) / run_slots.split_task_gate.SETTINGS)[0]
+        project_config = run_slots.read_json_file(Path(project) / run_slots.split_task_gate.SETTINGS)[0]
         return settings, project_config
     except Exception as error:  # noqa: BLE001 - settings must never stop a run
         print(f'orion-run: could not read the settings ({error}); serial mode is used.', file=sys.stderr)
