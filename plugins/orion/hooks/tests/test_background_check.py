@@ -1857,3 +1857,46 @@ def test_22_options_before_a_missing_subcommand_do_not_stall_the_hook():
     start = time.perf_counter()
     bc.redact(cmd)
     assert time.perf_counter() - start < 0.2, 'SLOW redact of 22 options'
+
+
+# ---------------------------------------------------------------- the plugin's own machine recorder
+
+PY = r'C:\Python\python.exe'
+
+
+@pytest.mark.parametrize('cmd', [
+    PY + r' -I C:\p\orion\1.0\hooks\machine_recorder.py --run',
+    r'"C:\Program Files\Python\python.exe" -I "C:\some folder\orion\hooks\machine_recorder.py" --run',
+    '/usr/bin/python3 -I /opt/orion/hooks/machine_recorder.py --run',
+])
+def test_the_running_machine_recorder_is_not_an_orphan(cmd):
+    assert orphans([proc(10, 'python', cmd=cmd, ppid=999)]) == []
+
+
+def test_the_real_recorder_command_is_recognized():
+    import machine_recorder
+    command = subprocess.list2cmdline(machine_recorder.recorder_command())
+    assert bc.is_recorder(proc(10, 'python', cmd=command)), command
+
+
+@pytest.mark.parametrize('name,cmd', [
+    ('python', PY + r' -I C:\p\hooks\machine_recorder.py'),  # not the loop
+    ('python', PY + r' C:\p\hooks\machine_recorder.py --run'),  # not started by the hook
+    ('python', PY + r' -I C:\p\hooks\machine_recorder.py --run --more'),
+    ('python', PY + r' -I C:\p\tools\machine_recorder.py --run'),  # another folder
+    ('python', PY + r' -I C:\p\hooks\my_machine_recorder.py --run'),
+    ('python', PY + r' -I C:\p\hooks\machine_recorder_py --run'),
+    ('python', PY + r' -I hooks\machine_recorder.py --run'),  # relative
+    ('python', PY + r' -I C:\p\job.py C:\p\hooks\machine_recorder.py --run'),  # only an argument of another script
+    ('python', PY + r' -I "C:\p\job.py" "C:\p\hooks\machine_recorder.py" --run'),
+    ('python', PY + r' -m pytest C:\p\hooks\machine_recorder.py --run'),
+    ('python', PY + r' -I C:\p\hooks\machine_recorder.py --run & python job.py'),
+    ('node', r'node -I C:\p\hooks\machine_recorder.py --run'),
+])
+def test_only_the_exact_recorder_command_is_skipped(name, cmd):
+    assert len(orphans([proc(10, name, cmd=cmd, ppid=999)])) == 1
+
+
+def test_a_wait_loop_that_names_the_recorder_is_still_listed():
+    cmd = "bash -c 'while true; do sleep 5; python -I /opt/orion/hooks/machine_recorder.py --run; done'"
+    assert len(orphans([proc(10, 'bash', cmd=cmd, ppid=999)])) == 1

@@ -19,7 +19,8 @@ It replaces about 8k tokens of always-loaded global rules with about 1.8k tokens
   - write gate (per agent: the reviewer writes only its memory, `.cache/` and `.tmp/`; the researcher only `.tmp/research/`; QA only `.tmp/qa/` and new spec files under test folders (never an existing file); it also works inside git worktrees; shell writes are not inspected);
   - usage log;
   - rounds log and its reminder;
-  - background-task check.
+  - background-task check;
+  - machine recorder (opt-in, off by default, see below).
 
   Their tests are in `hooks/tests/`.
 - `docs/WORKFLOW.md` shows the flow end to end, with diagrams.
@@ -79,6 +80,34 @@ Run the tests from `plugins/orion/`. `<python>` is a Python 3.11 or newer with `
 ## Not part of this plugin, on purpose
 **Commits, pushes and their permissions belong to each environment.** The plugin never blocks, gates or logs a commit or a push. If you want protections such as asking before `git push --force` or requiring a review trailer, configure them in that machine's or repo's own settings and hooks.
 
+## Settings
+All settings are optional: with no file, the defaults below apply. The plugin never creates or changes these files. There are two, each one JSON object:
+- **User file**, `~/.claude/orion.json`: for the whole machine.
+- **Project file**, `<project>/.claude/orion.json`: for that project only.
+
+A setting counts only in the file named here.
+
+| Setting | File | Default | What it does |
+|---|---|---|---|
+| `heavy_run_mode` | User; a project may only set `"serial"` | `"serial"` | `serial`: one test run at a time. `slots`: small runs share a CPU and RAM budget |
+| `cpu_slots` | User | 75 % of the logical CPUs | CPU budget in `slots` mode |
+| `ram_margin_gb` | User | `2` | Free RAM to keep in `slots` mode |
+| `machine_recorder` | User | `false` | `true` records CPU, memory and disks once a minute |
+| `heavy_run_gate` | Project | `true` | `false` lets test runs start without `orion-run` |
+| `heavy_commands` | Project | none | Regexes of other heavy commands; they must use `orion-run` and run alone |
+| `heavy_tests` | Project | none | Slow tests that only the orchestrator starts |
+| `never_skip_tests` | Project | none | Test sets that always run in the full run (read by the orchestrator, not by a hook) |
+| `rounds_log` | Project | `ROUNDS.csv`, or `docs/ROUNDS.csv` if only that one exists | Where the rounds log is: a relative `.csv` path inside the project |
+| `rounds_tracked_agents` | Project | worker and reviewer | More subagent types to log |
+| `context_alarm_tokens` | Project | `250000` | Context size at which a finished subagent raises a warning |
+| `task_budget_min`, `task_budget_files` | Project | `15`, `5` | Estimate above which a «single» task gets a warning to split it |
+| `orphan_age_s` | Project | `3600` (minimum 60) | Age in seconds at which a leftover background process is reported |
+| `research_domains` | Project | none | More hosts that can be fetched without asking |
+| `mutate_jobs` | Project | half the logical CPUs | Parallel jobs of `orion-mutate` |
+| `mutate_max`, `mutants_per_line` | Project | `30`, `2` | Limits on the mutants of one run and of one line |
+| `mutate_priority` | Project | `"low"` | CPU priority of `orion-mutate` |
+| `mutate_workdir` | Project | system temp folder | Existing folder, outside the project, for the temporary copy of `orion-mutate` |
+
 ## Rounds log
 - `rounds_log.py` (PostToolUse on Agent, SubagentStop) appends one row per finished worker or reviewer with the measured fields: date, role, model, agent id, tokens (the context of the final request, as `totalTokens`), minutes and tool uses. One row per round: a resumed agent whose row the orchestrator already labelled gets a new row for its next run, and the labelled row is never touched (`docs/ROUNDS_LOG.md`); writes go under a lock file.
 - `orion-round <agent-id> --stage S --round N --level L --verdict V ...` (in `bin/`, with a `.cmd` shim for Windows) sets the judgment fields of that row; each option replaces its field. `orion-round --set-defects <agent-id> N` records defects found later. Run `orion-round --help` for all options.
@@ -106,6 +135,50 @@ Several agents on one machine used to start test runs at the same time, at norma
 - `orion-run [--label TEXT] [--wait-max MINUTES] -- <command> [args...]` (in `bin/`, with a `.cmd` shim) runs one heavy command at a time per user and machine, across sessions and worktrees. It takes an OS file lock (`%LOCALAPPDATA%\orion\heavy-run.lock` on Windows, `$XDG_STATE_HOME/orion/` or `~/.local/state/orion/` elsewhere; never the temp folder, which differs per session; `ORION_HEAVY_LOCK` overrides it). A second run waits, prints who holds the lock once, and starts when it is free; past `--wait-max` (default 60) it exits 75. The command and every descendant run at below-normal CPU priority (Job Object on Windows, `nice +10` on POSIX), and when `orion-run` ends or is killed the whole tree ends with it (Windows Job Object kill-on-close; POSIX process group on SIGINT/SIGTERM; a SIGKILL of `orion-run` itself on POSIX can leave the tree running). It returns the command's exit code (127 when the command is not found). The lock is released by the OS when the holder dies, so it never goes stale. `orion-mutate` holds the same lock for its whole run. Argv only: it never passes the command through a shell. Accepted limits: the holder file keeps the first 200 characters of the command line in the user's profile; setting `ORION_HEAVY_LOCK_HELD` to the holder's pid skips the lock (nesting); `.cmd` targets go through cmd.exe.
 - **Resource slots (opt-in, `heavy_run_mode`).** By default (`serial`) `orion-run` behaves as above. With `"heavy_run_mode": "slots"` in the user file `~/.claude/orion.json`, small runs share a CPU and RAM budget instead of queuing one by one: `cpu_slots` defaults to 75 % of this machine's logical processors (at least 1), derived at every run and never written to a file, so a synced config cannot carry another machine's number (a hand-written value is clamped to this machine); a run starts only when available RAM is at least its declared RAM plus `ram_margin_gb` (default 2; clamped to the total RAM). A project's `.claude/orion.json` can only tighten: `"heavy_run_mode": "serial"` there wins, `slots` or budget keys there are ignored. Weight per run: `pytest -n K` takes K slots (`-n` is read from the argv, `PYTEST_ADDOPTS` and the first ini file pytest would use), `pytest` without `-n` takes 1, a targeted vitest, jest, `dotnet test`, playwright, karma, `ng test` or `npm|pnpm|yarn test` takes half the budget, and a full suite, `-m slow`, a `heavy_commands` match or any other command runs exclusive (alone); `--cpu N`, `--ram GB` and `--exclusive` override it. Every shared pytest run gets `PYTEST_XDIST_AUTO_NUM_WORKERS` capped at its slots. Waiters are served first in, first out (a later run may start only if the first in line still fits), and serial-mode runs and `orion-mutate` queue in the same line, so a stream of small runs cannot starve them. Old and new versions of `orion-run` never overlap (the lock file is shared by small runs and exclusive for the rest). Each run appends one line to `~/.claude/state/orion-run.jsonl` (label, mode, slots, RAM, reason, wait and run seconds, exit code) so the budget can be tuned from data. Accepted limits: a run nested inside a slots run (`ORION_HEAVY_LOCK_HELD`) takes no slots of its own, so it is not counted; a child that loses that variable and waits for an exclusive run holds the line until its `--wait-max`; the RAM check is skipped where RAM cannot be read (macOS); the POSIX code paths are not exercised on Windows.
 - `heavy_run_gate.py` (PreToolUse on Bash and PowerShell, for every session and agent) denies a command that starts a test runner outside `orion-run`: pytest (also `python -m pytest`, `uv run`, `poetry run`), `dotnet test`, vitest, jest, `npm|pnpm|yarn test` and `test:*` scripts, `ng test`, karma, `playwright test`, stryker and `dotnet stryker`, plus the project's `heavy_commands` (a list of regexes in `.claude/orion.json`). The reason repeats the whole command with `orion-run -- ` inserted where each run starts, and says to run long test commands in the background. Only the command position counts: a mention in `grep`, `echo`, a commit message, `--help`, `--version`, `--collect-only` or `pip install pytest` passes. A `software-engineer` asking for a full suite (a runner with no test target, or a `heavy_tests` entry) is denied even through `orion-run`: the orchestrator runs it. `"heavy_run_gate": false` in `.claude/orion.json` turns the gate off for a project; an invalid `heavy_commands` entry is skipped with a note; malformed input passes. Also read as runners: `python -m unittest` (also `python -Im pytest`), `hatch test`, `deno test`, `npm it` / `npm install-test`, `tox`, `nox` (always a full suite for a worker), `coverage run -m <runner>`, `yarn|pnpm|bun <runner>` (`yarn jest`), `uv run -- <runner>`, and, in PowerShell, a command after `$x = ` or inside a script block (`Measure-Command { ... }`, `try`/`catch`/`finally`, `& { ... }`). The wrapped command of `orion-run` is everything after its first `--`, whatever options come before. Known limits: nested shells (`bash -c "..."`, `cmd /c "..."`) and a runner inside a quoted `"$(...)"` are not parsed; `$x=cmd` written without a space, and a bare `{ ... }` argument of a mention in PowerShell (`Write-Host {pytest}`), are misread; a PowerShell `jest = 1` (a word, then `=`) is a hashtable entry and passes. Not seen: `make`, `just` (cover them with `heavy_commands`), `Invoke-Expression` / `iex`, `$x =pytest`, `[string]$x = pytest`, `$a, $b = pytest`, `${x} = pytest`, `pwsh -Command "..."` and `cmd /c ...`; `tox -l` / `-a`, `tox list|l|config|c` and `nox -l` / `--list-sessions` only list and pass (only flags before the first `--` count: `tox -- -l` is a real run); `hatch run test` and `deno task test` count as test scripts.
+
+### Machine recorder (opt-in, off by default)
+When a machine freezes, nobody knows why unless something was measuring. The recorder writes one line per minute with CPU, memory, page file or swap, disks and the busiest programs.
+
+**Turn it on:** put this in the USER file `~/.claude/orion.json` and start (or resume, or `/clear`) a Claude Code session. Only the literal `true` counts; a project's `.claude/orion.json` can never turn it on.
+```json
+{ "machine_recorder": true }
+```
+**Turn it off:** set it to `false` or remove the line. The recorder ends within about one minute. An unreadable or malformed file also means off (it is read twice, 2 s apart, so an editor that is saving does not end it).
+
+- **What runs:** one background process per user and machine, however many sessions there are, at low priority. No startup entry, no scheduled task, no service. `machine_recorder.py` (SessionStart) starts it; when off, that hook reads one file and creates nothing.
+- **When it ends by itself:** 30 minutes after the last Claude Code process is gone (closed or crashed). A new session cancels the count. Only sessions that started, resumed, cleared or compacted while the setting was on are registered; a session that was already open before it was turned on does not keep the recorder alive.
+- **What is stored, and where:** `~/.claude/state/orion-machine/machine-YYYY-MM-DD.jsonl`, one JSON object per line. Program names only: never command lines, window titles, paths, users or hosts. Nothing leaves the machine. The folder also holds small working files (`sessions.json` has process numbers and start times; `recorder.lock`, `admission.lock`).
+- **How long:** the 14 newest days that have data; older daily files are deleted, nothing else. Files are counted, not compared with the clock, so a wrong clock cannot wipe the history. Disk use is about 1 KB per line: about 1.4 MB a day, about 21 MB for 14 days. To delete everything, turn the recorder off, wait a minute and delete the folder.
+
+**How to read it.** Start at the last lines before the freeze:
+
+| Field | What it says |
+|---|---|
+| `ts`, `gap_s` | When, and the seconds since the previous sample. Much more than 60: the machine was stuck, or asleep |
+| `cpu_pct`, `top_cpu`, `top_process` | CPU in use, and who used it (`cores` = average processors in use; by program and by process) |
+| `free_ram_gb`, `total_ram_gb`, `top_ram` | Memory left, and who holds it |
+| `commit_gb`, `commit_limit_gb`, `swap_used_gb` | Promised memory. Close to the limit: programs fail or the system stalls |
+| `pages_in_s`, `pages_out_s` | Memory traffic with the disk. High for minutes: the machine is short of memory |
+| `disks` | Per disk: `busy_pct` and `queue` (waiting requests) |
+| `processes`, `errors` | Number of processes, and the readings that failed (their field is `null`) |
+
+For example, the last minutes with little free memory (PowerShell 7, or `jq`):
+```
+Get-Content ~/.claude/state/orion-machine/machine-2030-01-31.jsonl | ConvertFrom-Json | Where-Object free_ram_gb -lt 2 | Select-Object ts, gap_s, cpu_pct, free_ram_gb -Last 10
+jq -c 'select(.free_ram_gb < 2) | [.ts, .gap_s, .cpu_pct, .free_ram_gb]' ~/.claude/state/orion-machine/machine-2030-01-31.jsonl | tail
+```
+
+**Limits**
+- The first line of each run has no rates (`null`): they need two samples. Skip a line that does not parse (a hard reset can cut one).
+- Programs that live less than one interval (compilers, test workers) count in `cpu_pct` but appear in no top list. `cpu_pct` well above the sum of `top_cpu` means many short programs.
+- While a daily file is locked by another program, or the disk is full, those lines are lost; the recorder goes on.
+- macOS has no commit and no disk figures. The recorder was run for real on Windows only; the Linux and macOS code has tests, not a real run.
+- If something ends the recorder (a kill, or a Windows job that does not let a process leave it and closes with its session), the next session start, resume, `/clear` or compaction starts it again. Until then nothing is recorded.
+- Claude Code older than 2.1.214 does not tell hooks its process number; the nearest parent process named `claude*` is used. When there is none (for example, it runs under the name `node`), the recorder ends 30 minutes after the last session start.
+- After a plugin update the running recorder keeps the old code until it ends. It does not block the update. To switch at once, turn it off, wait a minute, turn it on and resume a session.
+- A home folder shared by several machines or containers has one recorder, on one of them.
+- Several user settings live in the same file: keep it one valid JSON object, saved as UTF-8 without a byte order mark.
+- To see why it does not start, run `python -I <plugin>/hooks/machine_recorder.py --run` by hand and read the message (Ctrl+C ends it).
 
 ### Research source gate
 `research_source_gate.py` (PreToolUse on `WebFetch`) makes Claude Code ask the user (`permissionDecision: "ask"`, reason names the host) before fetching a host outside `skills/research/domains.txt` and `research_domains`. Listed hosts and their subdomains pass untouched. Userinfo, port, case, a trailing dot and punycode are normalised, a backslash is read as a slash, and `evilgithub.com` does not match `github.com`. It never denies: an internal error prints nothing and the normal permission flow applies. `WebSearch` is not gated.

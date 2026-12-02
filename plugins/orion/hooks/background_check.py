@@ -20,6 +20,8 @@ What is listed (older than `orphan_age_s` seconds, default 3600, from .claude/or
 Own-session entries descend from the Claude Code process that runs this hook (the nearest ancestor named claude*); other
 sessions' processes are listed only when they are orphans. Orphan long runs are skipped when the command line looks like
 an editor, a language server, an MCP server or a dev server (is_service), because the check prefers silence to noise.
+The plugin's own machine recorder (machine_recorder.py --run, opt-in) outlives its parent on purpose: the exact form of its
+command line is skipped (is_recorder), nothing else.
 Each entry says which kind it is, and gives PID, start time, age, a shortened command line with secret-looking values
 hidden (redact) and the exact stop command to run by hand. At most MAX_LISTED entries plus a "+N more" line. It can
 include your own processes: the orchestrator decides.
@@ -207,6 +209,11 @@ REDACT_URL_USER = re.compile(r'(\w+://)[^/\s@]+@')
 REDACT_URL_QUERY = re.compile(r'([?&][^=&\s]+)=[^&\s\x22\x27]*')
 MAX_REDACT_INPUT = 2000
 CONTROL = re.compile(r'[\x00-\x1f\x7f]+')
+
+# The whole command line of machine_recorder.recorder_command(): <python> -I <absolute folder>/hooks/machine_recorder.py --run
+_ABSOLUTE = r'(?:[A-Za-z]:[\\/]|[\\/])'
+RECORDER = re.compile(r'(?:"[^"]+"|[^\s"]+) -I (?:"' + _ABSOLUTE + r'[^"]*[\\/]hooks[\\/]machine_recorder\.py"|'
+                      + _ABSOLUTE + r'[^\s"]*[\\/]hooks[\\/]machine_recorder\.py) --run\s*')
 
 
 class Proc(NamedTuple):
@@ -522,6 +529,12 @@ def is_service(p: Proc) -> bool:
     return False
 
 
+def is_recorder(p: Proc) -> bool:
+    """The plugin's own machine recorder. On POSIX a path with a space is not recognized (`ps` drops the quotes); a python
+    under init is not reported there anyway."""
+    return p.name.startswith('python') and bool(RECORDER.fullmatch(p.cmd or ''))
+
+
 def long_run(p: Proc) -> bool:
     """A generic interpreter or test/build runner an agent may have started and forgotten (not an editor, language
     server, MCP server or dev server: see is_service)."""
@@ -569,7 +582,7 @@ def find_background(procs: list, min_age_s: float, own_pid: int) -> list:
     session = session_pid(by_pid, own_pid)
     found = []
     for p in procs:
-        if p.pid == own_pid or p.age_s is None or p.cmd is None or p.age_s < min_age_s:
+        if p.pid == own_pid or p.age_s is None or p.cmd is None or p.age_s < min_age_s or is_recorder(p):
             continue
         waits = p.name in WAITERS and bool(WAIT_LOOP.search(p.cmd))
         disk = whole_disk_search(p)

@@ -20,6 +20,15 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"${CLAUDE_PLUGIN_ROOT}/hooks\"; ./run-hook.cmd machine_recorder.py; exit $LASTEXITCODE",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PreToolUse": [
