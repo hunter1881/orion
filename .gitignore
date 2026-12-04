@@ -2,5 +2,9 @@ __pycache__/
 .pytest_cache/
 .tmp/
 .cache/
-HANDOFF.md
+HANDOFF*.md
 CLAUDE.local.md
+.claude/
+.playwright-mcp/
+ROUNDS.csv
+reports/

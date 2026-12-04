@@ -13,7 +13,7 @@ flowchart TD
     R -- High<br/>existing data, secrets, caches,<br/>concurrency, money, publishing --> P
     R -.-> H[High only: the person is told<br/>before launching, with the trigger]
     H -.-> P
-    P --> W[Worker subagent per task<br/>orion:software-engineer<br/>split gate: brief needs a Task line]
+    P --> W[Worker subagent per task<br/>orion:software-engineer<br/>brief gate: needs Risk, Tests and Task lines]
     W --> WT[Worker: tests first, builds,<br/>mutants at Medium, area tests only,<br/>short report with numbers]
     WT --> O1[Orchestrator checks one key number itself<br/>and runs the full fast suite once per batch]
     O1 --> RV[Independent reviewer<br/>orion:architecture-reviewer<br/>Sonnet at Medium, Opus at High<br/>read-only: write gate]
@@ -58,13 +58,19 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph Blocks
-      G1[split_task_gate<br/>worker brief without a Task line]
+      G1[split_task_gate<br/>worker brief without a Task line,<br/>worker or reviewer brief without Risk or Tests lines,<br/>or asking for the full suite]
       G2[reviewer_write_gate<br/>reviewer, researcher or QA writing outside its folders]
+      G3[heavy_run_gate<br/>test run started outside orion-run]
+    end
+    subgraph Asks the person
+      A1[research_source_gate<br/>web page outside the curated list]
     end
     subgraph Reminds or measures
       H1[session_start<br/>process summary]
       H2[rounds_reminder<br/>missing rows, unchecked approvals]
       H3[usage_log + orion:process-monitor<br/>was the risk skill used? was there a reviewer?]
+      H4[rounds_log<br/>one row per round, context alarm]
+      H5[background_check<br/>leftover background processes]
     end
     subgraph Not in Orion, on purpose
       X1[commits and pushes<br/>each environment's own rules]

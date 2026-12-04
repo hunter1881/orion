@@ -1,11 +1,11 @@
 # Decision: adopt the "B-lite" calibration (2026-11-20)
 
 **Decided by:** the maintainer, 2026-11-20, after a measured benchmark.
-**Change:** folded into the existing rules (the maintainer preferred that to a separate override file): `rules/risk-levels.md` (High definition, Medium review, one mutant pass, reviewer starts from the worker's table), `rules/agent-efficiency.md` (unattended runs), `skills/orchestrate-stages` (task size), and the worker and reviewer agents, global and in the original project. Roll back from the Drive backup history.
+**Change:** folded into the existing rules (the maintainer preferred that to a separate override file): `rules/risk-levels.md` (High definition, Medium review, one mutant pass, reviewer starts from the worker's table), `rules/agent-efficiency.md` (unattended runs), `skills/orchestrate-stages` (task size), and the worker and reviewer agents, global and in the original project.
 
 ## Why
 The full process was too slow for the value it added on small, well-specified work, and the rounds log pointed at where the time goes:
-- In 155 rounds of `RONDAS.csv`, workers took ~117 h and ~21 M tokens; reviewers ~18 h and ~5 M tokens.
+- In 155 rounds of the rounds log, workers took ~117 h and ~21 M tokens; reviewers ~18 h and ~5 M tokens.
 - Reviews were not the waste: they rejected 26 of 56 deliveries, with real blocking and major findings.
 - "High" was triggered for anything that moves files or takes paths, even brand-new code with no users.
 - Mutants were run twice (worker and reviewer), and the reviewer re-derived the whole threat model.
@@ -51,7 +51,7 @@ Reading:
 - Or after the A3 rerun and the blind attack finish.
 
 ## Amendment 2026-11-21
-- Caches and their keys, and concurrency, stay **High even in new code**: their bugs are silent and pass normal tests (audio-key history; Sonnet failed twice on such code).
+- Caches and their keys, and concurrency, stay **High even in new code**: their bugs are silent and pass normal tests (seen in a real project; Sonnet failed twice on such code).
 - A read-only review found 18 inconsistencies. The 2026-11-21 fixes:
   - the reviewer's Medium/High split now lives in `risk-levels.md` (one source);
   - Opus scope in `subagent-models.md`;

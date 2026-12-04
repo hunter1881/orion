@@ -9,7 +9,7 @@
 | A reviewer is launched when a worker is launched | monitor (`NO-REVIEWER`) | every Medium or High session |
 | Workers carry a `Task:` line | monitor (`NO-TASK-LINE`) plus the split gate | 100% (the gate blocks the rest) |
 | Skills never invoked over a period | monitor, last line | none of risk-levels, orchestrate-stages or correction-round |
-| Always-on token cost | `claude --plugin-dir <plugin> plugin details orion` | ~1.3k tokens plus ~0.5k of session-start text, vs ~8k of global rules today |
+| Always-on token cost | `claude --plugin-dir <plugin> plugin details orion` | ~1.4k tokens plus ~0.3k of session-start text, vs ~8k of global rules today |
 | Quality not lowered | a hidden acceptance test and `defects_after_approval` in the rounds log | equal to or better than global rules |
 
 Run: `python -I <plugin>/skills/process-monitor/scripts/monitor.py --project <name>`, or ask for the `orion:process-monitor` skill.
