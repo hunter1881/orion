@@ -16,6 +16,13 @@ The heavy-run gate is a hook that denies a test run started without it.
 | `heavy_run_gate.py` (hook) | Denies a test runner started outside `orion-run`, and a worker's full suite even through it |
 | `orion-mutate` | Takes the same lock and joins the same queue for its whole run |
 
+How it does it:
+- **Lock file:** an OS file lock, per user and machine, across sessions and worktrees. Windows: `%LOCALAPPDATA%\orion\heavy-run.lock`. Elsewhere: `$XDG_STATE_HOME/orion/` or `~/.local/state/orion/`. Never the temp folder, which differs per session. `ORION_HEAVY_LOCK` overrides it.
+- **Stale locks:** the OS releases the lock when its holder dies, so a killed run never leaves one behind.
+- **Low priority:** below-normal CPU priority for the command and every descendant (a Job Object on Windows, `nice +10` on POSIX).
+- **Tree cleanup:** when `orion-run` ends or is killed, the whole tree ends (Windows Job Object kill-on-close; POSIX process group on SIGINT or SIGTERM).
+- **No shell:** the command is passed as argv, never through a shell.
+
 ## 2. Quick use
 
 ```text
@@ -129,7 +136,7 @@ RAM declared per run is 0.5 GB per CPU slot unless you override it.
 | It denies | Example |
 |---|---|
 | A test runner outside `orion-run` | `pytest`, `python -m pytest`, `uv run pytest`, `dotnet test`, `vitest`, `jest`, `npm test`, `ng test`, `karma`, `playwright test`, `stryker` |
-| Also read as runners | `python -m unittest`, `hatch test`, `deno test`, `tox`, `nox`, `coverage run -m <runner>`, `yarn jest` |
+| Also read as runners | `python -m unittest`, `hatch test`, `deno test`, `tox`, `nox`, `coverage run -m <runner>`, `yarn jest`, `uv run -- <runner>`, `poetry run <runner>`; `hatch run test` and `deno task test` count as test scripts |
 | The project's `heavy_commands` | Regexes in `.claude/orion.json`, for renders and long scans |
 | A worker's full suite, even through `orion-run` | A `software-engineer` agent running a runner with no target, or a `heavy_tests` entry |
 
@@ -168,9 +175,18 @@ One JSON line per run, appended to `~/.claude/state/orion-run.jsonl` (`$ORION_RU
 | `run_s` | Seconds the command ran; `0` when it never started |
 | `exit` | Exit code `orion-run` returned |
 | `reason` | Why the weight was chosen, up to 120 characters; `null` in serial mode |
-<!-- cpu_s and key: added with learned weights step 1 -->
+| `cpu_s` | User plus kernel CPU seconds of the whole process tree, rounded to 3 decimals; `null` when it cannot be measured (never `0`) |
+| `key` | First 16 hex characters of a SHA-256 over the project folder and the full command; equal commands in one project share a key |
 
-Privacy rule: the row holds the sanitized label only, never the command line.
+How `cpu_s` is measured:
+- Windows: every process that was in the run's Job Object, including those that already ended.
+- POSIX: only descendants that were waited for. Orphans reparented to init are lost, so the value can be low. This path has not been run on a real POSIX machine yet.
+- `null` when the command was not found, the run was interrupted, or the measurement failed.
+- A nested run writes its own row, and the outer run's `cpu_s` already includes it.
+
+`key` is a hash, not the command. Equal commands in one project get the same key, so later runs can be matched with earlier ones. A short, common command could still be guessed from its key.
+
+Privacy rule: the row holds the sanitized label and the hash key only, never the command line, a path or an argument.
 Control characters in a label become `?`.
 
 ## 9. Exit codes of `orion-run` itself
