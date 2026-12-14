@@ -326,7 +326,7 @@ def test_ac7_fixed_worker_count_gets_the_cap_and_serial_mode_none(home, tmp_path
 
 # ------------------------------------------------------------------------------------------------ AC-9 telemetry
 
-FIELDS = {'ts', 'label', 'mode', 'cpu', 'ram_gb', 'exclusive', 'wait_s', 'run_s', 'exit', 'reason'}
+FIELDS = {'ts', 'label', 'mode', 'cpu', 'ram_gb', 'exclusive', 'wait_s', 'run_s', 'exit', 'reason', 'cpu_s', 'key'}
 
 
 def test_ac9_slots_run_appends_one_row_with_every_field(home):

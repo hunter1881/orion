@@ -589,6 +589,7 @@ if os.name == 'nt':
     from ctypes import wintypes
 
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS = 1
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x0020
     BELOW_NORMAL_PRIORITY_CLASS = 0x4000
@@ -615,10 +616,18 @@ if os.name == 'nt':
                     ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
                     ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
 
+    class _BasicAccounting(ctypes.Structure):
+        _fields_ = [('TotalUserTime', ctypes.c_int64), ('TotalKernelTime', ctypes.c_int64),
+                    ('ThisPeriodTotalUserTime', ctypes.c_int64), ('ThisPeriodTotalKernelTime', ctypes.c_int64),
+                    ('TotalPageFaultCount', wintypes.DWORD), ('TotalProcesses', wintypes.DWORD),
+                    ('ActiveProcesses', wintypes.DWORD), ('TotalTerminatedProcesses', wintypes.DWORD)]
+
     _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
     _kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
     _kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    _kernel32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+                                                    wintypes.LPVOID]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
@@ -740,6 +749,23 @@ def spawn(command, kwargs):
             raise
         _kill_suspended(proc, job)  # not assigned: fall back below
     return subprocess.Popen(command, **kwargs), None
+
+
+def job_cpu_seconds(job):
+    """Windows: user + kernel CPU seconds of every process the job ever held (running or already ended), from
+    JobObjectBasicAccountingInformation (100 ns ticks; Total*, not ThisPeriod*). Read it before close_job. None when
+    there is no job or the query fails: an unknown value is never reported as 0. Microsoft docs:
+    QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION."""
+    if not job or os.name != 'nt':
+        return None
+    try:
+        info = _BasicAccounting()
+        if not _kernel32.QueryInformationJobObject(job, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                                                   ctypes.byref(info), ctypes.sizeof(info), None):
+            return None
+        return (info.TotalUserTime + info.TotalKernelTime) / 1e7
+    except Exception:  # noqa: BLE001 - a measurement failure never fails a run
+        return None
 
 
 def close_job(job):

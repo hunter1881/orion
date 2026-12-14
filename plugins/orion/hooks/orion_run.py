@@ -12,14 +12,18 @@ killed session left test workers and browser drivers behind. This command is the
   its holder dies, so a killed run never leaves a stale lock. Next to the lock, `<lock>.holder` holds a JSON hint (pid,
   label, start, command) used only for the waiting message; it is never trusted and printed sanitized.
   A waiter polls every few seconds (no busy loop), prints the holder once, and gives up after --wait-max minutes (default
-  60) with exit code 75. Waiters are not served in order (flock gives no queue).
+  60) with exit code 75. Two waiters on this lock are not served in order (flock gives no queue), but each holds a
+  ticket in the slots queue while it waits, so slots-mode runs stop starting and cannot pass it (_WaitTicket).
 * Modes (setting `heavy_run_mode`, see run_slots.py). `serial` (default): the lock above, one run at a time. `slots`:
   runs share a CPU and RAM budget (run_admission.py): a weight is inferred from the command (`--cpu N`, `--ram GB` and
   `--exclusive` override it; they are ignored, with one note, in serial mode); unknown commands and full suites stay
   exclusive. A slots run for `pytest -n auto` gives its child PYTEST_XDIST_AUTO_NUM_WORKERS=<granted cpu>. An exclusive
   slots run also writes the `<lock>.holder` hint, so older versions waiting on the lock name who holds it.
 * Telemetry. One JSON line per run is appended to ~/.claude/state/orion-run.jsonl (ts, label, mode, cpu, ram_gb,
-  exclusive, wait_s, run_s, exit). ORION_RUN_HOME replaces the home folder (settings file and telemetry; tests). A write
+  exclusive, wait_s, run_s, exit, reason, cpu_s, key). `cpu_s` is the whole tree's user + kernel CPU seconds (null when
+  not measurable, never 0): Windows counts every process in the Job Object; POSIX counts only descendants that were
+  waited for (orphans reparented to init are lost). `key` is the first 16 hex characters of SHA-256 over the resolved
+  project folder and the full argv (a hash, so no command text, path or argument is stored). ORION_RUN_HOME replaces the home folder (settings file and telemetry; tests). A write
   error never fails the run.
 * Project file. The project's `.claude/orion.json` (heavy_commands, heavy_run_mode) is found by project_lookup:
   CLAUDE_PROJECT_DIR, else the nearest ancestor of the current folder that holds one (never the user's own file in the
@@ -49,6 +53,7 @@ Accepted risks (out of scope: they need someone acting on purpose on this machin
 """
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -371,9 +376,21 @@ def _install_signal_handlers():
                 signal.signal(getattr(signal, name), handler)
 
 
-def run_command(argv, child_env=None):
+def _children_cpu_s():
+    """POSIX: user + system CPU seconds of every child this process has waited for so far (None if unreadable)."""
+    try:
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return usage.ru_utime + usage.ru_stime
+    except Exception:  # noqa: BLE001 - a measurement failure never fails a run
+        return None
+
+
+def run_command(argv, child_env=None, usage=None):
     """Run argv at low priority with stdin, stdout and stderr passed through; return its exit code. The whole tree
-    is ended on return, error, Ctrl-C and SIGTERM."""
+    is ended on return, error, Ctrl-C and SIGTERM. When `usage` (a dict) is given, usage['cpu_s'] is set on a normal end
+    to the tree's user + kernel CPU seconds, or to None when it cannot be measured (no job, failed call, never 0); it is
+    left unset when the command was not found or the run was interrupted (the caller reads that as None too)."""
     import orion_mutate as om
     exe = shutil.which(argv[0])
     if exe is None:
@@ -386,6 +403,7 @@ def run_command(argv, child_env=None):
     if os.name != 'nt':
         kwargs.update(om.posix_group_kwargs(om.LOW_PRIORITY))
     _install_signal_handlers()
+    before = _children_cpu_s() if os.name != 'nt' else None
     proc, job = om.spawn([exe, *argv[1:]], kwargs)
     try:
         code = proc.wait()
@@ -395,12 +413,34 @@ def run_command(argv, child_env=None):
     else:
         if os.name != 'nt':
             end_tree(proc, job, graceful=True)  # leftovers of the group (workers, drivers) do not outlive the run
+            after = _children_cpu_s()
+            cpu = after - before if before is not None and after is not None else None
+        else:
+            cpu = om.job_cpu_seconds(job)  # before close_job: the handle must be open
+        if usage is not None:
+            usage['cpu_s'] = cpu
     finally:
         om.close_job(job)
     return code if code >= 0 else 128 - code
 
 
 # ---------------------------------------------------------------------------------------------- command line
+
+def command_key(command, project):
+    """A 16-hex-character key for "this command in this project": SHA-256 over the resolved project folder (case-folded
+    on Windows), a NUL, and the real argv words joined by NUL. Only the hash is stored, never the text. It never
+    raises: None when the project folder is unknown (`project` None) or any step fails (a key is a hint, never a reason to stop a run)."""
+    try:
+        if project is None:
+            return None
+        folder = str(Path(project).resolve())
+        if os.name == 'nt':
+            folder = folder.casefold()
+        data = '\0'.join([folder, *command]).encode('utf-8', 'surrogatepass')
+        return hashlib.sha256(data).hexdigest()[:16]
+    except Exception:  # noqa: BLE001
+        return None
+
 
 def split_command(argv):
     """(options, command) around the first `--`; command is None when there is none."""
@@ -512,14 +552,14 @@ def slots_child_env(weight):
 def run_serial(command, label, command_text, args, timing):
     with heavy_lock(label, command_text, args.wait_max * 60, args.poll):
         timing['run_start'] = time.monotonic()
-        return run_command(command)
+        return run_command(command, usage=timing)
 
 
 def run_slots_mode(command, label, command_text, args, settings, weight, timing):
     lock = lock_path()
     if _nested_in_slots_mode(lock):
         timing['run_start'] = time.monotonic()
-        return run_command(command)  # inside a heavy run that holds the machine's resources: counts nothing extra
+        return run_command(command, usage=timing)  # inside a heavy run that holds the machine's resources: counts nothing extra
     sys.modules.setdefault('orion_run', sys.modules[__name__])  # run_admission imports orion_run: one set of exceptions
     import run_admission
     with run_admission.acquire_slots(weight, settings, label, args.wait_max * 60, args.poll, sys.stderr):
@@ -528,7 +568,7 @@ def run_slots_mode(command, label, command_text, args, settings, weight, timing)
             if weight.exclusive:
                 write_holder(lock, label, command_text)  # a hint for older versions waiting on the legacy lock
             try:
-                return run_command(command, slots_child_env(weight))
+                return run_command(command, slots_child_env(weight), timing)
             finally:
                 if weight.exclusive:
                     with contextlib.suppress(OSError):
@@ -545,12 +585,14 @@ def total_ram_gb():
         return None
 
 
-def load_run_settings():
-    """(Settings, project config dict). Notes go to stderr once; a failure here falls back to serial, never a crash."""
+def load_run_settings(project=None):
+    """(Settings, project config dict). Notes go to stderr once; a failure here falls back to serial, never a crash.
+    `project` is the folder main() already looked up; without it the lookup is done here."""
     try:
         import run_slots
         home = os.environ.get(HOME_ENV)
-        project = project_dir()  # once: the settings and the project config must come from the same folder
+        if project is None:
+            project = project_dir()  # once: the settings and the project config must come from the same folder
         settings = run_slots.load_settings(project, home=home or None, total_ram_gb=total_ram_gb())
         for note in settings.notes:
             print(note, file=sys.stderr)
@@ -622,7 +664,14 @@ def main(argv=None):
         return EXIT_USAGE
     label = sanitize(args.label if args.label else Path(command[0]).name, 80)
     command_text = sanitize(' '.join([Path(command[0]).name, *command[1:]]))  # no long interpreter path in the hint
-    settings, project_config = load_run_settings()
+    try:
+        project = project_dir()  # the only lookup of a run: settings, project config and the telemetry key share it
+    except Exception as error:  # noqa: BLE001 - e.g. a deleted current folder on POSIX
+        project = None
+        print(f'orion-run: could not read the settings ({error}); serial mode is used.', file=sys.stderr)
+        settings, project_config = SERIAL_FALLBACK, {}
+    else:
+        settings, project_config = load_run_settings(project)
     weight = None
     if settings.heavy_run_mode == 'slots':
         weight, problem = slots_weight(command, args, settings, project_config)
@@ -637,17 +686,20 @@ def main(argv=None):
                   file=sys.stderr)
     timing = {'queued': time.monotonic(), 'run_start': None}
     code = EXIT_USAGE
+    key = command_key(command, project)
     try:
         code = launch(command, label, command_text, args, settings, weight, timing)
     finally:
         end, started = time.monotonic(), timing['run_start']
+        cpu = timing.get('cpu_s')  # None unless the run ended normally and was measurable
         write_telemetry({
             'ts': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'label': label,
             'mode': settings.heavy_run_mode, 'cpu': weight.cpu if weight else None,
             'ram_gb': weight.ram_gb if weight else None, 'exclusive': weight.exclusive if weight else True,
             'wait_s': round((started if started is not None else end) - timing['queued'], 3),
             'run_s': round(end - started, 3) if started is not None else 0.0, 'exit': code,
-            'reason': sanitize(weight.reason, 120) if weight else None})
+            'reason': sanitize(weight.reason, 120) if weight else None,
+            'cpu_s': round(cpu, 3) if isinstance(cpu, (int, float)) else None, 'key': key})
     return code
 
 
