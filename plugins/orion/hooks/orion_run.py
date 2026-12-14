@@ -387,9 +387,9 @@ def _children_cpu_s():
 
 def run_command(argv, child_env=None, usage=None):
     """Run argv at low priority with stdin, stdout and stderr passed through; return its exit code. The whole tree
-    is ended on return, error, Ctrl-C and SIGTERM. When `usage` (a dict) is given, usage['cpu_s'] is set to the tree's
-    user + kernel CPU seconds on a normal end, and left unset (unknown, never 0) when the command was not found, the
-    run was interrupted or the measurement is not available."""
+    is ended on return, error, Ctrl-C and SIGTERM. When `usage` (a dict) is given, usage['cpu_s'] is set on a normal end
+    to the tree's user + kernel CPU seconds, or to None when it cannot be measured (no job, failed call, never 0); it is
+    left unset when the command was not found or the run was interrupted (the caller reads that as None too)."""
     import orion_mutate as om
     exe = shutil.which(argv[0])
     if exe is None:
@@ -425,17 +425,25 @@ def run_command(argv, child_env=None, usage=None):
 
 # ---------------------------------------------------------------------------------------------- command line
 
-def command_key(command):
+_LOOKUP = object()  # command_key's default: find the project folder itself (main() passes the one it already found)
+
+
+def command_key(command, project=_LOOKUP):
     """A 16-hex-character key for "this command in this project": SHA-256 over the resolved project folder (case-folded
-    on Windows), a NUL, and the real argv words joined by NUL. Only the hash is stored, never the text."""
+    on Windows), a NUL, and the real argv words joined by NUL. Only the hash is stored, never the text. It never
+    raises: None when the project folder is unknown (`project` None) or any step fails (a key is a hint, never a reason to stop a run)."""
     try:
-        project = str(Path(project_dir()).resolve())
-    except OSError:
-        project = str(project_dir())
-    if os.name == 'nt':
-        project = project.casefold()
-    data = '\0'.join([project, *command]).encode('utf-8', 'surrogatepass')
-    return hashlib.sha256(data).hexdigest()[:16]
+        if project is _LOOKUP:
+            project = project_dir()
+        if project is None:
+            return None
+        folder = str(Path(project).resolve())
+        if os.name == 'nt':
+            folder = folder.casefold()
+        data = '\0'.join([folder, *command]).encode('utf-8', 'surrogatepass')
+        return hashlib.sha256(data).hexdigest()[:16]
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def split_command(argv):
@@ -581,12 +589,14 @@ def total_ram_gb():
         return None
 
 
-def load_run_settings():
-    """(Settings, project config dict). Notes go to stderr once; a failure here falls back to serial, never a crash."""
+def load_run_settings(project=None):
+    """(Settings, project config dict). Notes go to stderr once; a failure here falls back to serial, never a crash.
+    `project` is the folder main() already looked up; without it the lookup is done here."""
     try:
         import run_slots
         home = os.environ.get(HOME_ENV)
-        project = project_dir()  # once: the settings and the project config must come from the same folder
+        if project is None:
+            project = project_dir()  # once: the settings and the project config must come from the same folder
         settings = run_slots.load_settings(project, home=home or None, total_ram_gb=total_ram_gb())
         for note in settings.notes:
             print(note, file=sys.stderr)
@@ -658,7 +668,14 @@ def main(argv=None):
         return EXIT_USAGE
     label = sanitize(args.label if args.label else Path(command[0]).name, 80)
     command_text = sanitize(' '.join([Path(command[0]).name, *command[1:]]))  # no long interpreter path in the hint
-    settings, project_config = load_run_settings()
+    try:
+        project = project_dir()  # the only lookup of a run: settings, project config and the telemetry key share it
+    except Exception as error:  # noqa: BLE001 - e.g. a deleted current folder on POSIX
+        project = None
+        print(f'orion-run: could not read the settings ({error}); serial mode is used.', file=sys.stderr)
+        settings, project_config = SERIAL_FALLBACK, {}
+    else:
+        settings, project_config = load_run_settings(project)
     weight = None
     if settings.heavy_run_mode == 'slots':
         weight, problem = slots_weight(command, args, settings, project_config)
@@ -673,7 +690,7 @@ def main(argv=None):
                   file=sys.stderr)
     timing = {'queued': time.monotonic(), 'run_start': None}
     code = EXIT_USAGE
-    key = command_key(command)
+    key = command_key(command, project)
     try:
         code = launch(command, label, command_text, args, settings, weight, timing)
     finally:
