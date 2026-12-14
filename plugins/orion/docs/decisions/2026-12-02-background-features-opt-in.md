@@ -22,6 +22,8 @@
 - Run for real on Windows by the orchestrator.
 
 ## Options not taken
+Reconstructed from the notes of the time, not a list recorded when the decision was made.
+
 - On by default: contradicts the rule above.
 - Autostart with the system (startup entry, scheduled task, service): ruled out by the maintainer; the recorder starts only with a Claude Code session.
 - A project file able to turn it on: the setting is machine-wide, so only the user file counts.

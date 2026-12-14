@@ -22,6 +22,8 @@
 - Reviewer's reproduction: three concurrent runs, overlap 0.000 s, no orphans. A killed holder was replaced by the next waiter in 0.69 s.
 
 ## Options not taken
+Reconstructed from the notes of the time, not a list recorded when the decision was made.
+
 - Keep the rule as text only: that was the state that failed.
 - Gate only the full suite: the freeze came from several test sets with browsers at once, not from one full suite.
 - A lock per project: the lock is per user and machine on purpose, because the CPU and RAM that froze are machine-wide.

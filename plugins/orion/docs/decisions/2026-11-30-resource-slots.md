@@ -24,6 +24,8 @@
 - Full suite: 1,846 passed, 7 skipped.
 
 ## Options not taken
+Reconstructed from the notes of the time, not a list recorded when the decision was made.
+
 - Make `slots` the default: not before a measured trial.
 - A fixed slot count in the config: it would be tied to one machine.
 - A JSON ledger of running processes: crash release becomes manual and process ids are reused.
