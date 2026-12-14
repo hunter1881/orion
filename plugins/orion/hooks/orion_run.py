@@ -19,7 +19,10 @@ killed session left test workers and browser drivers behind. This command is the
   exclusive. A slots run for `pytest -n auto` gives its child PYTEST_XDIST_AUTO_NUM_WORKERS=<granted cpu>. An exclusive
   slots run also writes the `<lock>.holder` hint, so older versions waiting on the lock name who holds it.
 * Telemetry. One JSON line per run is appended to ~/.claude/state/orion-run.jsonl (ts, label, mode, cpu, ram_gb,
-  exclusive, wait_s, run_s, exit). ORION_RUN_HOME replaces the home folder (settings file and telemetry; tests). A write
+  exclusive, wait_s, run_s, exit, reason, cpu_s, key). `cpu_s` is the whole tree's user + kernel CPU seconds (null when
+  not measurable, never 0): Windows counts every process in the Job Object; POSIX counts only descendants that were
+  waited for (orphans reparented to init are lost). `key` is the first 16 hex characters of SHA-256 over the resolved
+  project folder and the full argv (a hash, so no command text, path or argument is stored). ORION_RUN_HOME replaces the home folder (settings file and telemetry; tests). A write
   error never fails the run.
 * Project file. The project's `.claude/orion.json` (heavy_commands, heavy_run_mode) is found by project_lookup:
   CLAUDE_PROJECT_DIR, else the nearest ancestor of the current folder that holds one (never the user's own file in the
@@ -49,6 +52,7 @@ Accepted risks (out of scope: they need someone acting on purpose on this machin
 """
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -371,9 +375,21 @@ def _install_signal_handlers():
                 signal.signal(getattr(signal, name), handler)
 
 
-def run_command(argv, child_env=None):
+def _children_cpu_s():
+    """POSIX: user + system CPU seconds of every child this process has waited for so far (None if unreadable)."""
+    try:
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return usage.ru_utime + usage.ru_stime
+    except Exception:  # noqa: BLE001 - a measurement failure never fails a run
+        return None
+
+
+def run_command(argv, child_env=None, usage=None):
     """Run argv at low priority with stdin, stdout and stderr passed through; return its exit code. The whole tree
-    is ended on return, error, Ctrl-C and SIGTERM."""
+    is ended on return, error, Ctrl-C and SIGTERM. When `usage` (a dict) is given, usage['cpu_s'] is set to the tree's
+    user + kernel CPU seconds on a normal end, and left unset (unknown, never 0) when the command was not found, the
+    run was interrupted or the measurement is not available."""
     import orion_mutate as om
     exe = shutil.which(argv[0])
     if exe is None:
@@ -386,6 +402,7 @@ def run_command(argv, child_env=None):
     if os.name != 'nt':
         kwargs.update(om.posix_group_kwargs(om.LOW_PRIORITY))
     _install_signal_handlers()
+    before = _children_cpu_s() if os.name != 'nt' else None
     proc, job = om.spawn([exe, *argv[1:]], kwargs)
     try:
         code = proc.wait()
@@ -395,12 +412,31 @@ def run_command(argv, child_env=None):
     else:
         if os.name != 'nt':
             end_tree(proc, job, graceful=True)  # leftovers of the group (workers, drivers) do not outlive the run
+            after = _children_cpu_s()
+            cpu = after - before if before is not None and after is not None else None
+        else:
+            cpu = om.job_cpu_seconds(job)  # before close_job: the handle must be open
+        if usage is not None:
+            usage['cpu_s'] = cpu
     finally:
         om.close_job(job)
     return code if code >= 0 else 128 - code
 
 
 # ---------------------------------------------------------------------------------------------- command line
+
+def command_key(command):
+    """A 16-hex-character key for "this command in this project": SHA-256 over the resolved project folder (case-folded
+    on Windows), a NUL, and the real argv words joined by NUL. Only the hash is stored, never the text."""
+    try:
+        project = str(Path(project_dir()).resolve())
+    except OSError:
+        project = str(project_dir())
+    if os.name == 'nt':
+        project = project.casefold()
+    data = '\0'.join([project, *command]).encode('utf-8', 'surrogatepass')
+    return hashlib.sha256(data).hexdigest()[:16]
+
 
 def split_command(argv):
     """(options, command) around the first `--`; command is None when there is none."""
@@ -512,14 +548,14 @@ def slots_child_env(weight):
 def run_serial(command, label, command_text, args, timing):
     with heavy_lock(label, command_text, args.wait_max * 60, args.poll):
         timing['run_start'] = time.monotonic()
-        return run_command(command)
+        return run_command(command, usage=timing)
 
 
 def run_slots_mode(command, label, command_text, args, settings, weight, timing):
     lock = lock_path()
     if _nested_in_slots_mode(lock):
         timing['run_start'] = time.monotonic()
-        return run_command(command)  # inside a heavy run that holds the machine's resources: counts nothing extra
+        return run_command(command, usage=timing)  # inside a heavy run that holds the machine's resources: counts nothing extra
     sys.modules.setdefault('orion_run', sys.modules[__name__])  # run_admission imports orion_run: one set of exceptions
     import run_admission
     with run_admission.acquire_slots(weight, settings, label, args.wait_max * 60, args.poll, sys.stderr):
@@ -528,7 +564,7 @@ def run_slots_mode(command, label, command_text, args, settings, weight, timing)
             if weight.exclusive:
                 write_holder(lock, label, command_text)  # a hint for older versions waiting on the legacy lock
             try:
-                return run_command(command, slots_child_env(weight))
+                return run_command(command, slots_child_env(weight), timing)
             finally:
                 if weight.exclusive:
                     with contextlib.suppress(OSError):
@@ -637,17 +673,20 @@ def main(argv=None):
                   file=sys.stderr)
     timing = {'queued': time.monotonic(), 'run_start': None}
     code = EXIT_USAGE
+    key = command_key(command)
     try:
         code = launch(command, label, command_text, args, settings, weight, timing)
     finally:
         end, started = time.monotonic(), timing['run_start']
+        cpu = timing.get('cpu_s')  # None unless the run ended normally and was measurable
         write_telemetry({
             'ts': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'label': label,
             'mode': settings.heavy_run_mode, 'cpu': weight.cpu if weight else None,
             'ram_gb': weight.ram_gb if weight else None, 'exclusive': weight.exclusive if weight else True,
             'wait_s': round((started if started is not None else end) - timing['queued'], 3),
             'run_s': round(end - started, 3) if started is not None else 0.0, 'exit': code,
-            'reason': sanitize(weight.reason, 120) if weight else None})
+            'reason': sanitize(weight.reason, 120) if weight else None,
+            'cpu_s': round(cpu, 3) if isinstance(cpu, (int, float)) else None, 'key': key})
     return code
 
 
