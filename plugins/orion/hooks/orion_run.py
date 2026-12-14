@@ -12,7 +12,8 @@ killed session left test workers and browser drivers behind. This command is the
   its holder dies, so a killed run never leaves a stale lock. Next to the lock, `<lock>.holder` holds a JSON hint (pid,
   label, start, command) used only for the waiting message; it is never trusted and printed sanitized.
   A waiter polls every few seconds (no busy loop), prints the holder once, and gives up after --wait-max minutes (default
-  60) with exit code 75. Waiters are not served in order (flock gives no queue).
+  60) with exit code 75. Two waiters on this lock are not served in order (flock gives no queue), but each holds a
+  ticket in the slots queue while it waits, so slots-mode runs stop starting and cannot pass it (_WaitTicket).
 * Modes (setting `heavy_run_mode`, see run_slots.py). `serial` (default): the lock above, one run at a time. `slots`:
   runs share a CPU and RAM budget (run_admission.py): a weight is inferred from the command (`--cpu N`, `--ram GB` and
   `--exclusive` override it; they are ignored, with one note, in serial mode); unknown commands and full suites stay
@@ -425,16 +426,11 @@ def run_command(argv, child_env=None, usage=None):
 
 # ---------------------------------------------------------------------------------------------- command line
 
-_LOOKUP = object()  # command_key's default: find the project folder itself (main() passes the one it already found)
-
-
-def command_key(command, project=_LOOKUP):
+def command_key(command, project):
     """A 16-hex-character key for "this command in this project": SHA-256 over the resolved project folder (case-folded
     on Windows), a NUL, and the real argv words joined by NUL. Only the hash is stored, never the text. It never
     raises: None when the project folder is unknown (`project` None) or any step fails (a key is a hint, never a reason to stop a run)."""
     try:
-        if project is _LOOKUP:
-            project = project_dir()
         if project is None:
             return None
         folder = str(Path(project).resolve())
