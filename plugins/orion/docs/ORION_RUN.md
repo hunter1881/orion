@@ -1,0 +1,216 @@
+# orion-run: the test queue and the heavy-run gate
+
+How test runs are queued, weighed and limited on one machine.
+Source of truth: `hooks/orion_run.py`, `run_slots.py`, `run_admission.py`, `run_locks.py`, `heavy_run_gate.py`, `project_lookup.py`.
+
+## 1. What it is and why
+
+Several agents on one machine used to start test runs at the same time, at normal priority, and froze it. Runs that died left browsers and test workers behind.
+
+`orion-run` is the one door for heavy runs. It queues them, runs them at low priority, and ends the whole process tree when it ends.
+The heavy-run gate is a hook that denies a test run started without it.
+
+| Piece | What it does |
+|---|---|
+| `orion-run` (in `bin/`, with a `.cmd` shim) | Waits its turn, runs the command at low CPU priority, cleans up the tree, writes one telemetry row |
+| `heavy_run_gate.py` (hook) | Denies a test runner started outside `orion-run`, and a worker's full suite even through it |
+| `orion-mutate` | Takes the same lock and joins the same queue for its whole run |
+
+## 2. Quick use
+
+```text
+orion-run -- pytest tests/test_report.py -x
+orion-run -- dotnet test MyApp.Tests --filter Name~Login
+orion-run -- npx vitest run src/report.test.ts
+orion-run --cpu 4 -- ./my-parallel-tests.sh
+orion-run --exclusive --label nightly -- npx playwright test
+orion-run --wait-max 120 -- pytest -m slow
+```
+
+| Need | How |
+|---|---|
+| Run a long command in the background | Start the `orion-run` command with the Bash tool's `run_in_background` parameter and end your turn; never `sleep` or poll (skill `orion:agent-efficiency`) |
+| Tell the queue the real parallelism | `--cpu N` (slots mode only) |
+| Run alone | `--exclusive` (slots mode only) |
+| Wait longer or not at all | `--wait-max MINUTES`; default 60, `0` means one try |
+| Name the run for the waiting message | `--label TEXT` (default: the command name) |
+
+`orion-run` passes the command's argv straight through; it never uses a shell.
+
+## 3. The flow
+
+```mermaid
+flowchart TD
+    C[Command typed by a person or agent] --> G{Heavy-run gate<br/>test runner outside orion-run?}
+    G -- yes --> D[Denied: reason shows the command<br/>with orion-run inserted]
+    G -- no, or already orion-run --> O[orion-run starts]
+    O --> M{heavy_run_mode}
+    M -- serial --> S[One run at a time<br/>machine-wide lock]
+    M -- slots --> W[Weigh the command<br/>CPU slots and RAM, or exclusive]
+    S --> Q[Wait in line: first in, first out<br/>head-of-line rule]
+    W --> Q
+    Q --> P[Run at low priority]
+    P --> E[Whole process tree ended]
+    E --> T[One telemetry row]
+```
+
+Text description: a command first meets the gate; an unwrapped test runner is denied, anything else reaches `orion-run`, which picks serial or slots mode, weighs the run in slots mode, waits in a first-in first-out line, runs at low priority, ends the whole tree, and writes one telemetry row.
+
+## 4. Modes
+
+| Mode | Behavior | Default |
+|---|---|---|
+| `serial` | One heavy run at a time per user and machine, across sessions and worktrees. A second run waits | Yes |
+| `slots` | Small runs share a CPU and RAM budget. Only full suites, slow tests and unknown commands run alone | Opt-in |
+
+**Turn slots on:** put `"heavy_run_mode": "slots"` in the user file `~/.claude/orion.json`.
+
+| Where | What it may set |
+|---|---|
+| User file `~/.claude/orion.json` (or `$ORION_RUN_HOME/.claude/orion.json`) | `heavy_run_mode`, `cpu_slots`, `ram_margin_gb` |
+| Project file `.claude/orion.json` | `heavy_run_mode: "serial"` only; it wins over a user `slots`. A project `slots` or budget key is ignored |
+
+Slots budget rules:
+- `cpu_slots` defaults to 75 % of this machine's logical processors, at least 1.
+- It is derived at every run and never written to a file, so a synced config cannot carry another machine's number.
+- A hand-written `cpu_slots` above this machine's CPU count is clamped, with a note.
+- A shared run starts only when available RAM is at least its declared RAM plus `ram_margin_gb`.
+- `ram_margin_gb` defaults to 2 and is clamped to the total RAM.
+- An exclusive run skips the RAM check: it is alone, so slots never make it wait longer than serial mode.
+- An invalid setting falls back to its default with one note on stderr.
+
+Where the project file is found (`project_lookup.py`):
+- `CLAUDE_PROJECT_DIR` when set.
+- Otherwise the nearest folder above the current one that holds `.claude/orion.json`.
+- The user's own file in the home folder is never taken as a project file; the walk stops at home.
+- The walk stops at the first folder holding `.git`. A git worktree without its own file uses its main checkout's file.
+- With no file found, the current folder is used.
+
+## 5. Weight of a run (slots mode)
+
+In serial mode, every run is alone, and `--cpu`, `--ram` and `--exclusive` are ignored with one note.
+
+| Command | Slots taken |
+|---|---|
+| `pytest -n K` (read from argv, `PYTEST_ADDOPTS` and the first ini file pytest would use; the last `-n` wins) | K |
+| `pytest -n auto` or `-n logical` | Half the budget (the child gets `PYTEST_XDIST_AUTO_NUM_WORKERS` capped at its slots) |
+| `pytest` alone or with a target | 1 |
+| Targeted `vitest`, `jest`, `karma`, `ng test`, `playwright test`, `dotnet test`, `npm\|pnpm\|yarn\|bun test` | Half the budget (at least 1) |
+| `--collect-only`, `--version`, `--help` and other list or help flags on a known runner | 1 |
+| Full suite (no test target, or a `heavy_tests` entry), `-m slow` | Exclusive |
+| A `heavy_commands` match | Exclusive |
+| Any command that is not a known test runner | Exclusive |
+| A request above the budget (`pytest -n 32` on a 12-slot budget) | Exclusive |
+| An `-n` value or ini `addopts` that cannot be read | Exclusive (safe side) |
+
+RAM declared per run is 0.5 GB per CPU slot unless you override it.
+
+| Override | Effect |
+|---|---|
+| `--cpu N` | Sets the slots (whole number, at least 1) and clears "exclusive" for that run; above the budget means exclusive |
+| `--ram GB` | Declares the RAM of the run; above this machine's total RAM is an error (exit 2) |
+| `--exclusive` | Runs alone, whatever the inferred weight |
+
+## 6. Waiting in line
+
+- Waiters are served first in, first out. A waiter keeps a ticket while it waits; the lock proves it is alive.
+- The oldest live ticket is the head. The head starts as soon as it fits.
+- Head-of-line rule: a later run starts only if it fits and, after it starts, the head would still fit with what is left (slots and RAM).
+- An exclusive head blocks every later start. A later exclusive waiter never starts before the head.
+- A run that waits prints the holder once, then a status line at most every 30 seconds.
+- Serial-mode runs and `orion-mutate` take a ticket too, so a stream of small runs cannot starve them.
+- Limit: two serial-mode waiters compete for the plain file lock, which gives no order between them. FIFO is guaranteed among slots-mode runs.
+- Old and new versions of `orion-run` never overlap: the lock file is shared by small runs and exclusive for the rest.
+
+## 7. The heavy-run gate
+
+`heavy_run_gate.py` is a PreToolUse hook on Bash and PowerShell, for every session and agent.
+
+| It denies | Example |
+|---|---|
+| A test runner outside `orion-run` | `pytest`, `python -m pytest`, `uv run pytest`, `dotnet test`, `vitest`, `jest`, `npm test`, `ng test`, `karma`, `playwright test`, `stryker` |
+| Also read as runners | `python -m unittest`, `hatch test`, `deno test`, `tox`, `nox`, `coverage run -m <runner>`, `yarn jest` |
+| The project's `heavy_commands` | Regexes in `.claude/orion.json`, for renders and long scans |
+| A worker's full suite, even through `orion-run` | A `software-engineer` agent running a runner with no target, or a `heavy_tests` entry |
+
+The denial text repeats the whole command with `orion-run -- ` inserted where each run starts, and says to run long commands in the background.
+
+What passes:
+- Only the command position counts. A mention in `grep`, `echo`, a commit message or `pip install pytest` passes.
+- `--help`, `--version` and `--collect-only` pass.
+- `tox -l`, `tox list` and `nox -l` only list and pass; `tox -- -l` is a real run.
+
+Rules of use:
+- The orchestrator runs full suites and slow tiers, one at a time. A worker runs only its new tests and the touched area (skill `orion:risk-levels`, Which tests to run).
+- Turn the gate off for a project with `"heavy_run_gate": false` in `.claude/orion.json`.
+- An invalid `heavy_commands` entry is skipped with a note. Malformed hook input passes.
+
+Known limits of the gate (it reads command text, it does not run a shell):
+- Not parsed: nested shells (`bash -c "..."`, `cmd /c "..."`, `pwsh -Command "..."`) and a runner inside a quoted `"$(...)"`.
+- Not seen: `make`, `just` (cover them with `heavy_commands`), `Invoke-Expression` or `iex`.
+- Not seen in PowerShell: `$x =pytest`, `[string]$x = pytest`, `$a, $b = pytest`, `${x} = pytest`.
+- Misread in PowerShell: `$x=cmd` written without a space, and a bare `{ ... }` argument of a mention (`Write-Host {pytest}`).
+- A PowerShell `jest = 1` (a word, then `=`) is a hashtable entry and passes.
+
+## 8. Telemetry
+
+One JSON line per run, appended to `~/.claude/state/orion-run.jsonl` (`$ORION_RUN_HOME` replaces the home folder). A write error never fails the run.
+
+| Field | Meaning |
+|---|---|
+| `ts` | UTC time the run ended, ISO 8601, seconds |
+| `label` | Sanitized label, up to 80 characters |
+| `mode` | `serial` or `slots` |
+| `cpu` | CPU slots taken; `null` in serial mode |
+| `ram_gb` | RAM declared; `null` in serial mode |
+| `exclusive` | `true` when the run was alone (always in serial mode) |
+| `wait_s` | Seconds in line before the command started |
+| `run_s` | Seconds the command ran; `0` when it never started |
+| `exit` | Exit code `orion-run` returned |
+| `reason` | Why the weight was chosen, up to 120 characters; `null` in serial mode |
+<!-- cpu_s and key: added with learned weights step 1 -->
+
+Privacy rule: the row holds the sanitized label only, never the command line.
+Control characters in a label become `?`.
+
+## 9. Exit codes of `orion-run` itself
+
+| Code | Meaning |
+|---|---|
+| The command's own code | `128` plus the signal number on POSIX |
+| 75 | The lock or slots were not free within `--wait-max` |
+| 127 | Command not found, or it could not be started |
+| 2 | Invalid use (no command after `--`, bad `--wait-max`, `--cpu` or `--ram`), or the lock file cannot be used |
+| 130 | Interrupted (Ctrl-C or SIGTERM); the command and its tree were ended |
+
+Most error messages carry a "Fix:" hint.
+
+## 10. Accepted limits
+
+- The holder file keeps the first 200 characters of the command line (sanitized) in the user's profile, for the waiting message.
+- Setting `ORION_HEAVY_LOCK_HELD` to the holder's pid skips the lock (nesting). Someone who does this on purpose is out of scope.
+- A run nested inside a slots run takes no slots of its own, so it is not counted.
+- A child that loses `ORION_HEAVY_LOCK_HELD` and waits for an exclusive run holds the line until its `--wait-max`.
+- A waiting `orion-run` whose parent shell was killed still runs its command once it gets the lock.
+- `.cmd` and `.bat` targets go through `cmd.exe`, which parses their arguments.
+- Only CPU priority is lowered. Disk I/O and memory are not covered.
+- On POSIX, a SIGKILL of `orion-run` itself can leave the tree running. On Windows the Job Object ends it.
+- The RAM check is skipped where RAM cannot be read (for example macOS); one note says so.
+- A wall-clock step can shorten the 30-second window that counts recent admissions, for a moment weakening the RAM check.
+- The POSIX code paths are not exercised on Windows.
+
+## 11. Settings of the queue
+
+Keys live in `.claude/orion.json`, in the user file or the project file as shown.
+
+| Key | Lives in | Default | Effect |
+|---|---|---|---|
+| `heavy_run_mode` | User; a project may only set `"serial"` | `"serial"` | `serial` or `slots` |
+| `cpu_slots` | User | 75 % of logical CPUs, at least 1 | CPU budget in slots mode |
+| `ram_margin_gb` | User | `2` | Free RAM kept in slots mode |
+| `heavy_commands` | Project | none | List of regexes: other heavy commands that must use `orion-run` and run exclusive |
+| `heavy_tests` | Project | none | Path fragments or test names that only the orchestrator starts; counted as a full suite |
+| `heavy_run_gate` | Project | `true` | `false` lets test runs start without `orion-run` |
+| `never_skip_tests` | Project | none | Test sets that always run in the orchestrator's full run; read by the orchestrator, not by a hook |
+
+Environment variables: `ORION_HEAVY_LOCK` (lock file path), `ORION_RUN_HOME` (home folder for the user file and telemetry), `CLAUDE_PROJECT_DIR` (project folder).
