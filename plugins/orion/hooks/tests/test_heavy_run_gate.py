@@ -980,3 +980,13 @@ def test_cd_and_environment_builtins_never_match_heavy_commands(tmp_path, comman
 ])
 def test_cd_prefix_does_not_hide_a_heavy_command(tmp_path, command, agent, expected):
     assert verdict(command, agent=agent, project=config(tmp_path, SCENE_HEAVY)) == expected
+
+
+@pytest.mark.parametrize('command, tool', [
+    ('case $x in a) pytest tests;; esac', 'Bash'),
+    ('select x in a; do pytest tests; done', 'Bash'),
+    ('Set-Location x; pytest tests', 'PowerShell'),
+    ('$env:PY -m pytest tests', 'PowerShell'),
+])
+def test_bodies_behind_trusted_heads_are_still_judged(command, tool):
+    assert verdict(command, tool=tool) == LOCK
