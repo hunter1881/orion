@@ -888,3 +888,95 @@ def test_round_guard_inner_of_no_words_is_none():
     finally:
         sys.path.remove(str(HOOKS))
     assert heavy_run_gate.round_guard_inner([]) is None
+
+
+# Gate false positives round 2 (2026-12-16): loop word lists are data, read-only file tools, `$VAR -m <module>`
+@pytest.mark.parametrize('command', [
+    'for f in tests/scene/a.py tests/scene/b.py; do grep -n x $f; done',
+    'for f in tests/scene/a.py; do\n  cat $f\ndone',
+    'orion-run -- for f in tests/scene/a.py; do echo $f; done',
+    'while read f; do wc -l tests/scene/a.py; done < tests/scene/list.txt',
+    'case tests/scene/a.py in *.py) echo py;; esac',
+    'select f in tests/scene/a.py; do echo $f; done',
+    'foreach ($f in tests/scene/a.py, tests/scene/b.py) { Write-Host $f }',
+])
+@pytest.mark.parametrize('agent', [None, SE])
+def test_loop_word_lists_are_data(tmp_path, command, agent):
+    powershell = command.startswith('foreach')
+    assert verdict(command, tool='PowerShell' if powershell else 'Bash', agent=agent,
+                   project=config(tmp_path, SCENE_HEAVY)) == PASS
+
+
+@pytest.mark.parametrize('command, agent, expected', [
+    ('for f in a b; do pytest tests; done', SE, WORKER),
+    ('for f in a b; do pytest tests; done', None, LOCK),
+    ('for f in a b; do pytest tests/scene/test_x.py; done', None, LOCK),
+    ('for f in a b; do python tests/scene/run.py; done', SE, WORKER),
+    ('for f in a b; do python tests/scene/run.py $f; done', None, LOCK),
+    ('for f in $(pytest tests); do echo $f; done', None, LOCK),
+    ('foreach ($f in tests/scene/a.py) { pytest tests }', SE, WORKER),
+])
+def test_a_heavy_command_in_a_loop_body_is_still_denied(tmp_path, command, agent, expected):
+    tool = 'PowerShell' if command.startswith('foreach') else 'Bash'
+    assert verdict(command, tool=tool, agent=agent, project=config(tmp_path, SCENE_HEAVY)) == expected
+
+
+@pytest.mark.parametrize('command', [
+    'cmp tests/scene/a.py tests/scene/b.py', 'file tests/scene/a.py', 'stat tests/scene/a.py', 'du -sh tests/scene/',
+    'xxd tests/scene/a.py', 'od -c tests/scene/a.py', 'md5sum tests/scene/a.py', 'sha256sum tests/scene/a.py',
+    'realpath tests/scene/a.py', 'dirname tests/scene/a.py', 'basename tests/scene/a.py', 'readlink tests/scene/a.py',
+    'tree tests/scene', 'iconv -f latin1 -t utf8 tests/scene/a.py', 'dos2unix tests/scene/a.py',
+    'unix2dos tests/scene/a.py', 'git-lfs ls-files tests/scene',
+])
+@pytest.mark.parametrize('agent', [None, SE])
+def test_read_only_file_tools_pass(tmp_path, command, agent):
+    assert verdict(command, agent=agent, project=config(tmp_path, SCENE_HEAVY)) == PASS
+
+
+@pytest.mark.parametrize('command, agent, expected', [
+    ('$PY -m pytest tests/scene/test_x.py::t', None, LOCK),
+    ('${PY} -m pytest tests/scene/test_x.py::t', None, LOCK),
+    ('"$PY" -m pytest tests/scene/test_x.py::t', None, LOCK),
+    ('$PY -m pytest tests/scene/test_x.py::t', SE, LOCK),
+    ('orion-run -- $PY -m pytest tests/scene/test_x.py::t', SE, PASS),
+    ('orion-run -- ${PY} -m pytest tests/scene/test_x.py -x', None, PASS),
+    ('orion-run -- $PY -m pytest', SE, WORKER),
+    ('orion-run -- $PY -m pytest tests/', SE, WORKER),
+    ('$PY -m pytest', SE, WORKER),
+    ('$PY -m pytest', None, LOCK),
+    ('$PY -m ruff check tests/scene/test_x.py', SE, PASS),
+    ('$R check tests/scene/test_x.py', SE, WORKER),
+    ('$R check tests/scene/test_x.py', None, LOCK),
+    ('$PY -c "x" tests/scene/test_x.py', None, LOCK),
+    ('$PY tests/scene/run.py', None, LOCK),
+    ('$PY -m other tests/scene/test_x.py', None, LOCK),
+])
+def test_variable_program_with_dash_m_is_judged_like_python(tmp_path, command, agent, expected):
+    assert verdict(command, agent=agent, project=config(tmp_path, SCENE_HEAVY)) == expected
+
+
+@pytest.mark.parametrize('command, expected', [
+    ('& $py -m pytest tests/scene/test_x.py::t', LOCK),
+    ('orion-run -- $py -m pytest tests/scene/test_x.py::t', PASS),
+    ('& $env:PY -m pytest tests/scene/test_x.py::t', LOCK),
+])
+def test_powershell_call_operator_with_a_variable_program(tmp_path, command, expected):
+    assert verdict(command, tool='PowerShell', agent=SE, project=config(tmp_path, SCENE_HEAVY)) == expected
+
+
+@pytest.mark.parametrize('command', [
+    'cd tests/scene && ls', 'cd /abs/tests/scene; grep -n x a.py', 'pushd tests/scene', 'popd',
+    'export PYTHONPATH=tests/scene', 'unset X; cat tests/scene/a.py',
+])
+@pytest.mark.parametrize('agent', [None, SE])
+def test_cd_and_environment_builtins_never_match_heavy_commands(tmp_path, command, agent):
+    assert verdict(command, agent=agent, project=config(tmp_path, SCENE_HEAVY)) == PASS
+
+
+@pytest.mark.parametrize('command, agent, expected', [
+    ('cd tests/scene && pytest tests', SE, WORKER),
+    ('cd tests/scene && pytest tests/scene/test_x.py', None, LOCK),
+    ('export A=1; python tests/scene/run.py', None, LOCK),
+])
+def test_cd_prefix_does_not_hide_a_heavy_command(tmp_path, command, agent, expected):
+    assert verdict(command, agent=agent, project=config(tmp_path, SCENE_HEAVY)) == expected
