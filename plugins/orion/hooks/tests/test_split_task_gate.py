@@ -708,3 +708,33 @@ def test_lint_log_not_written_to_a_hardlinked_file(run, tmp_path):
     os.link(victim, tmp_path / LOG)
     denied(run(DENY_PROMPT, tmp_path), 'says "full suite')
     assert victim.read_bytes() == b'precious'
+
+
+@pytest.mark.parametrize('line', [
+    f'Task: single, estimate: 2 files (a.py + its test), 15 min, {REASON}',
+    f'Task: single, estimate: 15 min (incl. tests), 2 files, {REASON}',
+    f'Task: single, estimate: 2 files (a.py + its test), 15 min (padded), {REASON}',
+    f'Task: single, estimate: 2 files(x), 15 min(y), {REASON}'])
+def test_short_parenthetical_note_after_either_value_is_accepted(run, tmp_path, line):
+    assert run(line, tmp_path) == (0, '', '')
+
+
+def test_note_does_not_hide_an_over_budget_value(run, tmp_path):
+    rc, out, _ = run(f'Task: single, estimate: 2 files (a.py), 40 min (long), {REASON}', tmp_path)
+    assert rc == 0 and '40 min (budget 15)' in warning(out)
+
+
+@pytest.mark.parametrize('line', [
+    f'Task: single, estimate: 2 files (x, 99 min), {REASON}',
+    f'Task: single, estimate: 2 files (x), 3 files (y, 5 min), {REASON}',
+    f'Task: single, estimate: 2 files (a) b), 15 min, {REASON}',
+    f'Task: single, estimate: 2 files (a, b), 15 min, {REASON}',
+    f'Task: single, estimate: 2 files ({"x" * 80}), 15 min, {REASON}'])
+def test_note_with_comma_close_paren_or_too_long_never_makes_a_line_valid(run, tmp_path, line):
+    assert 'without an estimate' in warning(run(line, tmp_path)[1])
+
+
+def test_estimate_note_never_spans_a_line_break():
+    import split_task_gate as g
+    assert g.estimate('estimate: 2 files (a\nb), 15 min') is None
+    assert g.estimate('estimate: 2 files (a\r\nb), 15 min') is None
