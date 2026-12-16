@@ -555,7 +555,7 @@ def test_every_orion_run_option_still_denies_a_workers_full_suite(flag, valued, 
 
 
 def test_options_after_the_first_double_dash_belong_to_the_wrapped_command():
-    narrow = 'orion-run --cpu 2 -- python -I round_guard.py red-green --base r1 --expect X -- pytest tests'
+    narrow = 'orion-run --cpu 2 -- python -I round_guard.py red-green --base r1 --expect X -- pytest tests/test_a.py'
     assert verdict(narrow, agent='software-engineer') == PASS
     assert verdict('orion-run --exclusive -- pytest tests/test_a.py -x', agent='software-engineer') == PASS
     assert verdict('orion-run --cpu 2 -- pytest tests/test_a.py -x --exclusive', agent='software-engineer') == PASS
@@ -764,3 +764,127 @@ def test_workers_round_two_forms_through_orion_run():
                     'orion-run -- deno task test', 'orion-run -- hatch run pytest', 'orion-run -- python -Pm pytest'):
         assert verdict(command, agent='software-engineer') == WORKER, command
     assert verdict('orion-run -- tox list', agent='software-engineer') == PASS
+
+
+# Gate false positives (2026-12-16): lint tools and round_guard red-green are decided on what they really run
+SCENE_HEAVY = {'heavy_commands': [r'tests.(pieces|scene)([^A-Za-z0-9_]|$)']}
+SE = 'software-engineer'
+GUARD = 'python -I plugins/orion/skills/correction-round/scripts/round_guard.py red-green --base r1 --expect "x" '
+GUARD_OPTS = '--workdir W --scope software --overlay software/tests/scene/test_x.py --cwd software'
+
+
+@pytest.mark.parametrize('command', [
+    'uv run ruff check src/a.py tests/scene/test_x.py',
+    'uv run ruff format tests/scene/test_x.py',
+    'uv run pyright src/a.py tests/pieces/test_y.py',
+    'ruff check tests/scene/test_x.py',
+    'poetry run mypy tests/scene/test_x.py',
+    'python -m black tests/scene/test_x.py',
+    'python -m ruff check tests/pieces/',
+    'npx eslint tests/scene/a.ts',
+    'npx prettier --check tests/scene/a.ts',
+    'uvx ruff check tests/scene/test_x.py',
+    'tsc --noEmit tests/scene/a.ts',
+    'orion-run -- uv run ruff check tests/scene/test_x.py',
+])
+@pytest.mark.parametrize('agent', [None, SE])
+def test_lint_tools_never_match_heavy_commands(tmp_path, command, agent):
+    assert verdict(command, agent=agent, project=config(tmp_path, SCENE_HEAVY)) == PASS
+
+
+@pytest.mark.parametrize('command, expected', [
+    ('uv run ruff check src; python tests/scene/run.py', LOCK),
+    ('uv run ruff check src && python tests/scene/run.py', LOCK),
+    ('ruff check src | python tests/scene/run.py', LOCK),
+    ('uv run ruff check src; pytest', LOCK),
+    ('uv run ruff check src && pytest tests/', LOCK),
+    ('python tests/scene/run.py', LOCK),
+    ('uv run python tests/pieces/run.py', LOCK),
+])
+def test_lint_prefix_does_not_hide_a_heavy_command(tmp_path, command, expected):
+    assert verdict(command, project=config(tmp_path, SCENE_HEAVY)) == expected
+
+
+@pytest.mark.parametrize('command', [
+    GUARD + GUARD_OPTS + ' -- python -m pytest tests/scene/test_x.py -x',
+    'orion-run -- ' + GUARD + GUARD_OPTS + ' -- python -m pytest tests/scene/test_x.py -x',
+])
+def test_round_guard_decides_on_the_inner_command(tmp_path, command):
+    project = config(tmp_path, SCENE_HEAVY)
+    through = command.startswith('orion-run')
+    assert verdict(command, agent=SE, project=project) == (PASS if through else LOCK)
+
+
+def test_round_guard_lock_message_puts_orion_run_before_round_guard(tmp_path):
+    command = GUARD + GUARD_OPTS + ' -- python -m pytest tests/scene/test_x.py -x'
+    reason = reason_of(command, project=config(tmp_path, SCENE_HEAVY))
+    assert 'orion-run -- python -I plugins/orion/skills/correction-round/scripts/round_guard.py red-green' in reason
+
+
+@pytest.mark.parametrize('inner', ['python -m pytest', 'python -m pytest tests/', 'python tests/scene/run.py'])
+def test_round_guard_with_a_full_suite_or_heavy_inner_is_denied_for_a_worker(tmp_path, inner):
+    project = config(tmp_path, SCENE_HEAVY)
+    through = 'orion-run -- ' + GUARD + GUARD_OPTS + ' -- ' + inner
+    assert verdict(through, agent=SE, project=project) == WORKER
+    assert verdict(GUARD + GUARD_OPTS + ' -- ' + inner, agent=SE, project=project) == WORKER
+
+
+def test_round_guard_option_values_never_trigger(tmp_path):
+    command = GUARD + GUARD_OPTS + ' -- python -m black src/a.py'
+    assert verdict(command, agent=SE, project=config(tmp_path, SCENE_HEAVY)) == PASS
+
+
+def test_round_guard_without_separator_keeps_the_text_match(tmp_path):
+    project = config(tmp_path, SCENE_HEAVY)
+    assert verdict(GUARD + GUARD_OPTS, project=project) == LOCK
+    assert verdict('orion-run -- ' + GUARD + GUARD_OPTS, agent=SE, project=project) == WORKER
+
+
+# Correction round gate-fp-r1: a lint launch is still matched against heavy_commands, minus the files it is given
+@pytest.mark.parametrize('command, pattern', [
+    ('tsc -b', r'\btsc\b'),
+    ('mypy .', r'\bmypy\b'),
+    ('node -e 1 | tsc', r'\btsc\b'),
+    ('uv run mypy --strict .', r'\bmypy\b'),
+    ('./node_modules/.bin/tsc -b', r'\btsc\b'),
+])
+def test_lint_launch_still_matches_a_heavy_command_naming_the_program(tmp_path, command, pattern):
+    project = config(tmp_path, {'heavy_commands': [pattern]})
+    assert verdict(command, project=project) == LOCK
+    assert verdict(command, agent=SE, project=project) == WORKER
+
+
+@pytest.mark.parametrize('command', [
+    'uv run ruff check src/a.py tests/scene/test_x.py',
+    'ruff check tests\\scene\\test_x.py',
+    'mypy tests/scene',
+    'mypy --config-file tests.scene.ini src',
+])
+def test_lint_launch_files_are_hidden_from_heavy_commands(tmp_path, command):
+    assert verdict(command, agent=SE, project=config(tmp_path, SCENE_HEAVY)) == PASS
+
+
+def test_lint_launch_ignores_a_pattern_written_against_its_files(tmp_path):
+    # Documented trade-off: for a lint program, words with a slash or a file extension never reach heavy_commands,
+    # so a pattern for a heavy lint run must name the program and its options (for example `\\btsc\\b.*--build`).
+    project = config(tmp_path, {'heavy_commands': [r'\btsc\b.*packages/big']})
+    assert verdict('tsc -p packages/big', project=project) == PASS
+
+
+def test_heavy_segment_after_a_lint_prefix_is_denied_for_a_worker(tmp_path):
+    project = config(tmp_path, SCENE_HEAVY)
+    assert verdict('black --check . && pytest tests', agent=SE, project=project) == WORKER
+
+
+def test_heavy_segment_after_a_lint_prefix_is_denied_in_powershell(tmp_path):
+    project = config(tmp_path, SCENE_HEAVY)
+    assert verdict('ruff check; pytest', tool='PowerShell', project=project) == LOCK
+
+
+def test_round_guard_inner_of_no_words_is_none():
+    sys.path.insert(0, str(HOOKS))
+    try:
+        import heavy_run_gate
+    finally:
+        sys.path.remove(str(HOOKS))
+    assert heavy_run_gate.round_guard_inner([]) is None

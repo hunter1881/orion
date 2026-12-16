@@ -83,6 +83,7 @@ RUNNERS = {'pytest', 'py.test', 'vitest', 'jest', 'karma', 'stryker', 'dotnet-st
 RUN_SUBCOMMANDS = {'vitest': {'run', 'watch'}, 'karma': {'start'}, 'stryker': {'run'}, 'dotnet-stryker': {'run'},
                    'unittest': {'discover'}}
 MODULE_RUNNERS = {'pytest', 'unittest', 'tox', 'nox'}
+LINT_PROGRAMS = {'ruff', 'pyright', 'mypy', 'black', 'isort', 'flake8', 'pylint', 'eslint', 'prettier', 'tsc'}  # never heavy
 DIRECT_BINARIES = RUNNERS | {'playwright', 'ng'}  # `yarn jest`, `pnpm vitest run`, `bun vitest`: the package binary by name
 COVERAGE_VALUED = {'--rcfile', '--include', '--omit', '--source', '--data-file', '--context', '--debug', '--concurrency'}
 INFO_FLAGS_BY_RUNNER = {'tox': {'-l', '-a'}, 'nox': {'-l', '--list-sessions'}}  # never `-l` globally: pytest -l is --showlocals
@@ -336,8 +337,9 @@ class Launch:
     """A test runner launch: `name`, `args` after the runner (and its subcommand); `through` is True for orion-run, whose
     command words (after `--`) are `inner_words`."""
 
-    def __init__(self, name, args, through=False, inner_words=None):
+    def __init__(self, name, args, through=False, inner_words=None, lint=False):
         self.name, self.args, self.through, self.inner_words = name, args, through, inner_words or []
+        self.lint = lint  # a lint, format or type-check program: reached through the same wrappers, never a heavy run
 
 
 def resolve(words: list):
@@ -350,6 +352,8 @@ def resolve(words: list):
         return Launch(ORION_RUN, [], through=True, inner_words=inner[command_position(inner):])
     if prog in RUNNERS:
         return runner(prog, rest)
+    if prog in LINT_PROGRAMS:
+        return Launch(prog, rest, lint=True)
     if PYTHON.match(prog):
         k = 0
         while k < len(rest):
@@ -406,6 +410,8 @@ def module_runner(name: str, args: list):
     """Launch for `python -m <name> <args>` when the module is a test runner (or coverage wrapping one), else None."""
     if name == 'coverage':
         return coverage_run(args)
+    if name in LINT_PROGRAMS:
+        return Launch(name, args, lint=True)
     return runner(name, args) if name in MODULE_RUNNERS else None
 
 
@@ -522,10 +528,39 @@ def is_full_suite(launch: Launch, fragments: list, cwd=None) -> bool:
     return all(w.lower() in split_task_gate.FULL_TARGETS or w.lower().endswith('.sln') for w in positional)
 
 
+def round_guard_inner(words: list):
+    """Words of the command after the first `--` of `python [flags] round_guard.py red-green ...`, else None (no `--`: the
+    caller keeps the text match). round_guard runs that command, so it is judged as if typed directly."""
+    if not words or not PYTHON.match(base_name(words[0])):
+        return None
+    i = skip_options(words, 1, {'-X', '-W'})
+    if i >= len(words) or base_name(words[i]) != 'round_guard.py':
+        return None
+    rest = words[i + 1:]
+    if rest[:1] != ['red-green'] or '--' not in rest:
+        return None
+    inner = rest[rest.index('--') + 1:]
+    inner = inner[command_position(inner):]
+    return inner or None
+
+
+def without_files(words: list) -> str:
+    """The words as text without the files they name: a word with a slash or a file extension is dropped, except a path to a
+    lint program, which keeps its bare name."""
+    kept = [base_name(w) if base_name(w) in LINT_PROGRAMS else w for w in words]
+    return ' '.join(w for w in kept if not (re.search(r'[/\\]', w) or re.fullmatch(r'.+\.\w+', w)))
+
+
 def evaluate(words: list, patterns: list):
     """(launch or None, heavy command matched). `words` start at the program word."""
+    inner = round_guard_inner(words)
+    if inner is not None:
+        return evaluate(inner, patterns)
     launch = resolve(words)
     if launch is not None:
+        if launch.lint:  # the program and its options may still be named by heavy_commands, the files it is given may not
+            text = without_files(words)
+            return None, any(p.search(text) for p in patterns)
         return launch, False
     if words and base_name(words[0]) not in MENTION_PROGRAMS:
         text = ' '.join(words)
