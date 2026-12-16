@@ -534,7 +534,7 @@ def round_guard_inner(words: list):
     if not words or not PYTHON.match(base_name(words[0])):
         return None
     i = skip_options(words, 1, {'-X', '-W'})
-    if base_name(words[i]) != 'round_guard.py' if i < len(words) else True:
+    if i >= len(words) or base_name(words[i]) != 'round_guard.py':
         return None
     rest = words[i + 1:]
     if rest[:1] != ['red-green'] or '--' not in rest:
