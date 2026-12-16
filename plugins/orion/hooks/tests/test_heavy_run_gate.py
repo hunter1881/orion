@@ -864,6 +864,13 @@ def test_lint_launch_files_are_hidden_from_heavy_commands(tmp_path, command):
     assert verdict(command, agent=SE, project=config(tmp_path, SCENE_HEAVY)) == PASS
 
 
+def test_lint_launch_ignores_a_pattern_written_against_its_files(tmp_path):
+    # Documented trade-off: for a lint program, words with a slash or a file extension never reach heavy_commands,
+    # so a pattern for a heavy lint run must name the program and its options (for example `\\btsc\\b.*--build`).
+    project = config(tmp_path, {'heavy_commands': [r'\btsc\b.*packages/big']})
+    assert verdict('tsc -p packages/big', project=project) == PASS
+
+
 def test_heavy_segment_after_a_lint_prefix_is_denied_for_a_worker(tmp_path):
     project = config(tmp_path, SCENE_HEAVY)
     assert verdict('black --check . && pytest tests', agent=SE, project=project) == WORKER

@@ -137,7 +137,7 @@ RAM declared per run is 0.5 GB per CPU slot unless you override it.
 |---|---|
 | A test runner outside `orion-run` | `pytest`, `python -m pytest`, `uv run pytest`, `dotnet test`, `vitest`, `jest`, `npm test`, `ng test`, `karma`, `playwright test`, `stryker` |
 | Also read as runners | `python -m unittest`, `hatch test`, `deno test`, `tox`, `nox`, `coverage run -m <runner>`, `yarn jest`, `uv run -- <runner>`, `poetry run <runner>`; `hatch run test` and `deno task test` count as test scripts |
-| The project's `heavy_commands` | Regexes in `.claude/orion.json`, for renders and long scans |
+| The project's `heavy_commands` | Regexes in `.claude/orion.json`, for renders and long scans (for lint and type-check programs such as `ruff`, `mypy` or `tsc`, words with a slash or a file extension are ignored: name the program and its options, for example `\\btsc\\b.*--build`) |
 | A worker's full suite, even through `orion-run` | A `software-engineer` agent running a runner with no target, or a `heavy_tests` entry |
 
 The denial text repeats the whole command with `orion-run -- ` inserted where each run starts, and says to run long commands in the background.
