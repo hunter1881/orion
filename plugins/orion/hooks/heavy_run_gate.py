@@ -64,6 +64,8 @@ SAFE_FLAGS = {'--collect-only', '--co', '--version', '--help', '-h', '--list-tes
               '--listenvs', '--listenvs-all'}
 ENV_ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 PYTHON = re.compile(r'^(?:python|pythonw|py|pypy)\d*(?:\.\d+)*$')
+VARIABLE_PROGRAM = re.compile(r'^\$(?:\{[^{}$]+\}|[A-Za-z_][\w:.]*)$')  # `$PY`, `${PY}`, `$env:PY` as the program word
+LOOP_KEYWORDS = {'for', 'foreach', 'select', 'case'}  # `for f in <words>`, `case <word> in`: the words are data, not a command
 DURATION = re.compile(r'^\d+(?:\.\d+)?[smhd]?$')
 FLOW = {'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'nohup', 'exec', 'command', 'call', 'builtin',
         '&'}
@@ -102,7 +104,13 @@ MENTION_PROGRAMS = {'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'cat
                     'git', 'pip', 'pip3', 'ls', 'dir', 'find', 'sed', 'awk', 'wc', 'man', 'which', 'where', 'whereis',
                     'write-host', 'write-output', 'select-string', 'sls', 'findstr', 'get-content', 'gc', 'get-command',
                     'gci', 'get-childitem', 'test-path', 'rm', 'remove-item', 'cp', 'mv', 'copy-item', 'move-item',
-                    'mkdir', 'touch', 'tee', 'sort', 'uniq', 'cut', 'tr', 'diff', 'gh', 'code', 'vim', 'nano', 'notepad'}
+                    'mkdir', 'touch', 'tee', 'sort', 'uniq', 'cut', 'tr', 'diff', 'gh', 'code', 'vim', 'nano', 'notepad',
+                    # read-only file tools that never run project code
+                    'cmp', 'file', 'stat', 'du', 'xxd', 'od', 'hexdump', 'strings', 'md5sum', 'sha1sum', 'sha256sum',
+                    'realpath', 'dirname', 'basename', 'readlink', 'tree', 'iconv', 'dos2unix', 'unix2dos', 'git-lfs',
+                    'get-item', 'get-filehash', 'resolve-path', 'split-path',
+                    # change directory and environment only
+                    'cd', 'pushd', 'popd', 'set-location', 'export', 'unset'}
 PROGRAM_EXTENSIONS = ('.exe', '.cmd', '.bat', '.ps1', '.sh')
 SEGMENT_TEXT_MAX = 300
 
@@ -354,7 +362,7 @@ def resolve(words: list):
         return runner(prog, rest)
     if prog in LINT_PROGRAMS:
         return Launch(prog, rest, lint=True)
-    if PYTHON.match(prog):
+    if PYTHON.match(prog) or VARIABLE_PROGRAM.match(words[0]):  # a variable is judged like python only for `-m <module>`
         k = 0
         while k < len(rest):
             w = rest[k]
@@ -556,6 +564,8 @@ def evaluate(words: list, patterns: list):
     inner = round_guard_inner(words)
     if inner is not None:
         return evaluate(inner, patterns)
+    if words and (base_name(words[0]) in LOOP_KEYWORDS or (VARIABLE_PROGRAM.match(words[0]) and words[1:2] == ['in'])):
+        return None, False  # `$f in <words>` is the head of a PowerShell foreach; the commands of the loop come after `do`/`;` as segments of their own and are judged there
     launch = resolve(words)
     if launch is not None:
         if launch.lint:  # the program and its options may still be named by heavy_commands, the files it is given may not
