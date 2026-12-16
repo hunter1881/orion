@@ -146,6 +146,11 @@ What passes:
 - Only the command position counts. A mention in `grep`, `echo`, a commit message or `pip install pytest` passes.
 - `--help`, `--version` and `--collect-only` pass.
 - `tox -l`, `tox list` and `nox -l` only list and pass; `tox -- -l` is a real run.
+- Lint, format and type-check tools (`ruff`, `pyright`, `mypy`, `black`, `isort`, `flake8`, `pylint`, `eslint`, `prettier`, `tsc`), directly or through `uv run`, `poetry run`, `python -m` or `npx`, are not test runs. `heavy_commands` still applies to them, but sees only the program and its options, never the files they are given.
+- Read-only file tools (`cmp`, `file`, `stat`, `du`, `md5sum`, `tree` and similar) and the shell builtins `cd`, `pushd`, `popd`, `export` and `unset` (PowerShell `Set-Location`) never run their arguments. What follows them after `;`, `&&` or `|`, or inside `$(...)`, is judged on its own.
+- The word list of a loop head (`for f in ...`, `select`, `case`, PowerShell `foreach (...)`) is data. The loop body is judged as its own command.
+- `round_guard.py red-green ... -- <command>` is judged on `<command>` alone, as if it were typed directly.
+- A program held in a variable (`$PY`, `${PY}`, `$env:PY`) followed by `-m <module>` is judged like `python -m <module>`.
 
 Rules of use:
 - The orchestrator runs full suites and slow tiers, one at a time. A worker runs only its new tests and the touched area (skill `orion:risk-levels`, Which tests to run).
@@ -155,6 +160,7 @@ Rules of use:
 Known limits of the gate (it reads command text, it does not run a shell):
 - Not parsed: nested shells (`bash -c "..."`, `cmd /c "..."`, `pwsh -Command "..."`) and a runner inside a quoted `"$(...)"`.
 - Not seen: `make`, `just` (cover them with `heavy_commands`), `Invoke-Expression` or `iex`.
+- A variable program with anything but `-m` (`$R check ...`) and a project script given test paths (`python helper.py tests/...`) cannot be told apart from a test run: `heavy_commands` is matched on their whole text.
 - Not seen in PowerShell: `$x =pytest`, `[string]$x = pytest`, `$a, $b = pytest`, `${x} = pytest`.
 - Misread in PowerShell: `$x=cmd` written without a space, and a bare `{ ... }` argument of a mention (`Write-Host {pytest}`).
 - A PowerShell `jest = 1` (a word, then `=`) is a hashtable entry and passes.
