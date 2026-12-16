@@ -732,3 +732,9 @@ def test_note_does_not_hide_an_over_budget_value(run, tmp_path):
     f'Task: single, estimate: 2 files ({"x" * 80}), 15 min, {REASON}'])
 def test_note_with_comma_close_paren_or_too_long_never_makes_a_line_valid(run, tmp_path, line):
     assert 'without an estimate' in warning(run(line, tmp_path)[1])
+
+
+def test_estimate_note_never_spans_a_line_break():
+    import split_task_gate as g
+    assert g.estimate('estimate: 2 files (a\nb), 15 min') is None
+    assert g.estimate('estimate: 2 files (a\r\nb), 15 min') is None
