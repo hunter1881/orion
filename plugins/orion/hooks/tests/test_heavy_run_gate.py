@@ -838,3 +838,46 @@ def test_round_guard_without_separator_keeps_the_text_match(tmp_path):
     project = config(tmp_path, SCENE_HEAVY)
     assert verdict(GUARD + GUARD_OPTS, project=project) == LOCK
     assert verdict('orion-run -- ' + GUARD + GUARD_OPTS, agent=SE, project=project) == WORKER
+
+
+# Correction round gate-fp-r1: a lint launch is still matched against heavy_commands, minus the files it is given
+@pytest.mark.parametrize('command, pattern', [
+    ('tsc -b', r'\btsc\b'),
+    ('mypy .', r'\bmypy\b'),
+    ('node -e 1 | tsc', r'\btsc\b'),
+    ('uv run mypy --strict .', r'\bmypy\b'),
+    ('./node_modules/.bin/tsc -b', r'\btsc\b'),
+])
+def test_lint_launch_still_matches_a_heavy_command_naming_the_program(tmp_path, command, pattern):
+    project = config(tmp_path, {'heavy_commands': [pattern]})
+    assert verdict(command, project=project) == LOCK
+    assert verdict(command, agent=SE, project=project) == WORKER
+
+
+@pytest.mark.parametrize('command', [
+    'uv run ruff check src/a.py tests/scene/test_x.py',
+    'ruff check tests\\scene\\test_x.py',
+    'mypy tests/scene',
+    'mypy --config-file tests.scene.ini src',
+])
+def test_lint_launch_files_are_hidden_from_heavy_commands(tmp_path, command):
+    assert verdict(command, agent=SE, project=config(tmp_path, SCENE_HEAVY)) == PASS
+
+
+def test_heavy_segment_after_a_lint_prefix_is_denied_for_a_worker(tmp_path):
+    project = config(tmp_path, SCENE_HEAVY)
+    assert verdict('black --check . && pytest tests', agent=SE, project=project) == WORKER
+
+
+def test_heavy_segment_after_a_lint_prefix_is_denied_in_powershell(tmp_path):
+    project = config(tmp_path, SCENE_HEAVY)
+    assert verdict('ruff check; pytest', tool='PowerShell', project=project) == LOCK
+
+
+def test_round_guard_inner_of_no_words_is_none():
+    sys.path.insert(0, str(HOOKS))
+    try:
+        import heavy_run_gate
+    finally:
+        sys.path.remove(str(HOOKS))
+    assert heavy_run_gate.round_guard_inner([]) is None

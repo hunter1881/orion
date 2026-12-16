@@ -544,6 +544,13 @@ def round_guard_inner(words: list):
     return inner or None
 
 
+def without_files(words: list) -> str:
+    """The words as text without the files they name: a word with a slash or a file extension is dropped, except a path to a
+    lint program, which keeps its bare name."""
+    kept = [base_name(w) if base_name(w) in LINT_PROGRAMS else w for w in words]
+    return ' '.join(w for w in kept if not (re.search(r'[/\\]', w) or re.fullmatch(r'.+\.\w+', w)))
+
+
 def evaluate(words: list, patterns: list):
     """(launch or None, heavy command matched). `words` start at the program word."""
     inner = round_guard_inner(words)
@@ -551,7 +558,10 @@ def evaluate(words: list, patterns: list):
         return evaluate(inner, patterns)
     launch = resolve(words)
     if launch is not None:
-        return (None, False) if launch.lint else (launch, False)
+        if launch.lint:  # the program and its options may still be named by heavy_commands, the files it is given may not
+            text = without_files(words)
+            return None, any(p.search(text) for p in patterns)
+        return launch, False
     if words and base_name(words[0]) not in MENTION_PROGRAMS:
         text = ' '.join(words)
         return None, any(p.search(text) for p in patterns)
