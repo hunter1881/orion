@@ -9,7 +9,9 @@ Events (wired in hooks.json):
   * SubagentStop: writes the row from the agent's transcript (tool uses, minutes, tokens) and the model stored at
     launch, then removes the pending file. An agent that already has a row (a resumed agent stops again) gets that
     row updated in place. Without a pending launch and without a row it does nothing: the foreground PostToolUse that
-    follows writes that row.
+    follows writes that row. The exception is an agent inside a workflow (its transcript is
+    .../subagents/workflows/wf_<id>/agent-<agent_id>.jsonl): no PostToolUse Agent ever comes for it, so this event
+    writes its row.
 
 Measured columns: date (local), role, model, agent, tokens, duration_min, tool_uses. Judgment columns stay empty;
 the orchestrator sets them with `orion-round` (hooks/orion_round.py). Tokens = the context of the subagent's final
@@ -595,6 +597,13 @@ def take_run_minutes(agent_id: str):
     return max(0.0, time.time() - start) / 60
 
 
+def is_workflow_transcript(path: str, agent_id: str) -> bool:
+    """True for .../subagents/workflows/wf_<id>/agent-<agent_id>.jsonl, with either slash."""
+    parts = path.replace('\\', '/').split('/')[-4:]
+    return (len(parts) == 4 and parts[:2] == ['subagents', 'workflows'] and parts[3] == f'agent-{agent_id}.jsonl'
+            and parts[2].startswith('wf_') and len(parts[2]) > len('wf_'))
+
+
 def on_subagent_stop(payload: dict, project_dir: Path):
     """Write the agent's row from its transcript, or update the row it already has (a resumed agent stops again).
 
@@ -628,7 +637,8 @@ def on_subagent_stop(payload: dict, project_dir: Path):
     minutes = run_minutes if run_minutes is not None else usage.get('minutes')
     record_row(resolve_log(project_dir), row_values(
         agent_id, agent_type, launch.get('model') or usage.get('model'), usage.get('tokens'),
-        None if minutes is None else _minutes(minutes), usage.get('tool_uses')), create=launched,
+        None if minutes is None else _minutes(minutes), usage.get('tool_uses')),
+        create=launched or (isinstance(path, str) and is_workflow_transcript(path, agent_id)),
         run={'minutes': run_minutes, 'tool_total': usage.get('tool_uses')})
     with contextlib.suppress(OSError):
         pending.unlink()

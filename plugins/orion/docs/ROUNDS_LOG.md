@@ -7,6 +7,7 @@ background:  Agent ──► PostToolUse status=async_launched ──► pending
                                      ... agent runs ...
              SubagentStop (pending launch found) ──► append row from transcript ──► delete pending file
 run start:   SubagentStart (spawn or resume) ──► state file with the start time (orion-rounds-runs/<agent-id>.json)
+workflow:    agent() in a workflow script ──► SubagentStop (transcript under subagents/workflows/wf_<id>/) ──► append row
 resumed:     SendMessage ──► agent runs again ──► SubagentStop (no pending, row exists):
                last row open (no judgment field set) ──► UPDATE it in place (add this run's minutes)
                last row closed (any judgment field set) ──► APPEND a new row: this run's tokens, minutes and tool uses only

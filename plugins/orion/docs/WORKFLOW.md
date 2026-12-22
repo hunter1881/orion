@@ -64,6 +64,7 @@ flowchart LR
     end
     subgraph Asks the person
       A1[research_source_gate<br/>web page outside the curated list]
+      A2[workflow_gate<br/>workflow that runs the Orion worker]
     end
     subgraph Reminds or measures
       H1[session_start<br/>process summary]

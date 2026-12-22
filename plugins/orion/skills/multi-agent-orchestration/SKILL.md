@@ -16,6 +16,19 @@ The user asked for it on 2026-11-11 for all their projects: locks and reviews, i
 - **Do it directly** if the task takes few calls, if you already know where what you are looking for is, or if the code is so coupled that the context must be shared.
 - **Cost:** a multi-agent system spends about 15 times the tokens of a chat (Anthropic). Simplest solution first.
 
+## Workflows and ultracode (decision 2026-12-21)
+Claude Code can also run many agents from one script (the `Workflow` tool; "ultracode" makes it the default). It gives breadth; the Orion process gives control. Use each for its job:
+
+| Work | How |
+|---|---|
+| Building or fixing product code | The Orion process: worker and reviewer through the Agent tool |
+| A large audit, deep research, a bug hunt across a whole project | Offer a workflow |
+| Small or ordinary work | Neither, and no question |
+
+- **Ask before the first workflow of a task**, in one question: what it would do, about how many agents, and that it is more thorough but spends more tokens. If the user says no, continue the normal way. Do not ask again when the user already requested a workflow or ultracode is on.
+- **Do not build code with Orion's worker inside a workflow.** Agents started by a workflow do not pass the brief gate (Risk, Tests and Task lines). The hook `workflow_gate.py` asks the user when a workflow names that worker.
+- **Generic agents that write code inside a workflow are not detected.** This rule is the only guard there: findings of a workflow come back to the orchestrator, and the fixes follow the Orion process.
+
 ## Roles
 - **Orchestrator (the main session):** splits the work, chooses agent and model, decides whether to move on, and checks at least one key number of each report on its own.
 - **Workers:** do a bounded task and deliver numbers and evidence.

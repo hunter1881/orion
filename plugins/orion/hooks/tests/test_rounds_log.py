@@ -1366,3 +1366,84 @@ def test_defects_with_only_open_rows_are_refused_without_suggesting_a_verdict_la
     before = log.read_bytes()
     code, out, err = cli(tmp_path, project, 'ar5b', '--defects-after-approval', '1')
     assert code == 1 and 'no row with a verdict' in err and 'approved' not in err and log.read_bytes() == before
+
+
+# --- Agents inside a workflow: no PostToolUse Agent, so no pending launch -----------------------------------------
+
+def workflow_transcript(tmp_path, agent_id, run='wf_a1b2-c3'):
+    """The default transcript, moved to where Claude Code puts a workflow agent's."""
+    source = write_transcript(tmp_path, agent_id)
+    folder = source.parent / 'workflows' / run
+    folder.mkdir(parents=True, exist_ok=True)
+    return source.replace(folder / source.name)
+
+
+def workflow_stop(tmp_path, agent_id, path, **extra):
+    return {**stop(tmp_path, agent_id), 'agent_transcript_path': str(path), **extra}
+
+
+@pytest.mark.parametrize('slash', ['/', '\\'])
+def test_a_workflow_agent_gets_one_measured_row_and_a_repeated_stop_never_adds_one(tmp_path, project, slash):
+    path = str(workflow_transcript(tmp_path, 'awf1')).replace('\\', '/').replace('/', slash)
+    start_run(tmp_path, project, 'awf1', minutes_ago=4)
+    r = hook(tmp_path, project, workflow_stop(tmp_path, 'awf1', path))
+    assert (r.returncode, r.stdout, r.stderr) == (0, b'', b'')
+    log = project / 'ROUNDS.csv'
+    (row,) = rows(log)
+    assert (row['agent'], row['role']) == ('awf1', 'worker')
+    if os.name == 'nt' or slash == '/':  # elsewhere a backslash path cannot be opened: the fields stay empty
+        assert (row['model'], row['tokens'], row['tool_uses']) == ('claude-sonnet-x', LAST_REQUEST_TOKENS, '3')
+        assert abs(float(row['duration_min']) - 4.0) <= 0.5
+    before = log.read_bytes()
+    hook(tmp_path, project, workflow_stop(tmp_path, 'awf1', path))
+    assert log.read_bytes() == before
+
+
+def test_workflow_agents_stopping_together_get_one_row_each(tmp_path, project):
+    ids = ['awfa', 'awfb']
+    paths = {i: workflow_transcript(tmp_path, i) for i in ids}
+    env = env_for(tmp_path, project)
+    procs = [(subprocess.Popen([sys.executable, '-I', str(HOOK)], stdin=subprocess.PIPE, env=env), i)
+             for i in ids * 3]
+    for proc, agent_id in procs:
+        proc.stdin.write(json.dumps(workflow_stop(tmp_path, agent_id, paths[agent_id])).encode('utf-8'))
+        proc.stdin.close()
+    assert [proc.wait(timeout=60) for proc, _ in procs] == [0] * len(procs)
+    assert sorted(r['agent'] for r in rows(project / 'ROUNDS.csv')) == ids
+
+
+@pytest.mark.parametrize('kind', ['missing', 'folder'])
+def test_a_workflow_agent_with_an_unreadable_transcript_still_gets_its_row(tmp_path, project, kind):
+    path = tmp_path / 'sessions' / SESSION / 'subagents' / 'workflows' / 'wf_x' / 'agent-awf2.jsonl'
+    if kind == 'folder':
+        path.mkdir(parents=True)
+    hook(tmp_path, project, workflow_stop(tmp_path, 'awf2', path))
+    (row,) = rows(project / 'ROUNDS.csv')
+    assert (row['agent'], row['model'], row['tokens'], row['duration_min'], row['tool_uses']) == ('awf2', '', '', '', '')
+
+
+def test_an_untracked_agent_inside_a_workflow_writes_nothing(tmp_path, project):
+    path = workflow_transcript(tmp_path, 'awf3')
+    hook(tmp_path, project, workflow_stop(tmp_path, 'awf3', path, agent_type='Explore'))
+    assert not (project / 'ROUNDS.csv').exists()
+
+
+@pytest.mark.parametrize('path', [
+    's/subagents/workflows/agent-awf4.jsonl',
+    's/subagents/wf_1/agent-awf4.jsonl',
+    's/workflows/wf_1/agent-awf4.jsonl',
+    's/subagents/workflows/wf_/agent-awf4.jsonl',
+    's/subagents/workflows/run_1/agent-awf4.jsonl',
+    's/subagents/workflows/wf_1/more/agent-awf4.jsonl',
+    's/subagents/workflows-old/wf_1/agent-awf4.jsonl',
+    's/my-subagents/workflows/wf_1/agent-awf4.jsonl',
+    's/subagents/workflows/wf_1/agent-other.jsonl',
+    's/subagents/workflows/wf_1/agent-awf4.jsonl.bak',
+    'agent-awf4.jsonl',
+    None,
+    7,
+])
+def test_a_path_that_only_resembles_a_workflow_transcript_creates_no_row(tmp_path, project, path):
+    r = hook(tmp_path, project, {**stop(tmp_path, 'awf4'), 'agent_transcript_path': path})
+    assert (r.returncode, r.stdout, r.stderr) == (0, b'', b'')
+    assert not (project / 'ROUNDS.csv').exists()
