@@ -768,6 +768,25 @@ def job_cpu_seconds(job):
         return None
 
 
+def job_peak_memory_bytes(job):
+    """Windows: the peak memory of the whole job (PeakJobMemoryUsed) in bytes, from
+    JobObjectExtendedLimitInformation; no memory limit has to be set to read it. Read it before close_job. It counts
+    committed memory, not only memory in use: pages committed and never touched are included, and the peak of a process
+    that already ended is kept (both observed by the probe in tests/test_orion_run_memory.py, not promised by the
+    documentation). None when there is no job, the query fails or the value is 0 (a job that ran a process cannot
+    have used nothing)."""
+    if not job or os.name != 'nt':
+        return None
+    try:
+        info = _ExtendedLimits()
+        if not _kernel32.QueryInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                                                   ctypes.byref(info), ctypes.sizeof(info), None):
+            return None
+        return info.PeakJobMemoryUsed or None
+    except Exception:  # noqa: BLE001 - a measurement failure never fails a run
+        return None
+
+
 def close_job(job):
     """Closing the handle kills whatever is still in the job (KILL_ON_JOB_CLOSE): a test run leaves nothing behind."""
     if job:

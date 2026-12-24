@@ -165,6 +165,11 @@ def half_budget(settings: Settings) -> int:
     return max(1, settings.cpu_slots // 2)
 
 
+# The reason of a run that is exclusive only because its command was not recognised. apply_overrides replaces it
+# when --cpu or --exclusive is given, so orion-run can tell the two apart.
+UNKNOWN_COMMAND_REASON = 'a command that is not a known test runner'
+
+
 def exclusive_weight(settings: Settings, reason: str) -> Weight:
     return Weight(settings.cpu_slots, RAM_PER_CPU_GB * settings.cpu_slots, True, False, reason)
 
@@ -399,7 +404,7 @@ def infer_weight(argv, settings: Settings, project_config, cwd=None, environ=Non
         if heavy_run_gate.resolve(info) is not None:  # --collect-only, --version, --help: no test runs
             return sized(settings, 1, 'a run that only lists tests or prints help')
     if launch is None:
-        return exclusive_weight(settings, 'a command that is not a known test runner')
+        return exclusive_weight(settings, UNKNOWN_COMMAND_REASON)
     cwd = Path(cwd) if cwd is not None else None
     is_pytest = launch.name in ('pytest', 'py.test')
     if has_slow_marker(launch.args):
