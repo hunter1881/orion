@@ -56,7 +56,7 @@ def test_cpu_is_none_when_the_job_query_fails(monkeypatch):
     monkeypatch.setattr(om, 'job_cpu_seconds', lambda job: None)
     usage = {}
     assert orion_run.run_command([PYTHON, '-c', 'pass'], usage=usage) == 0
-    assert usage == {'cpu_s': None}
+    assert usage['cpu_s'] is None
 
 
 @windows_only

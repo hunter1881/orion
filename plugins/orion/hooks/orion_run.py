@@ -20,7 +20,9 @@ killed session left test workers and browser drivers behind. This command is the
   exclusive. A slots run for `pytest -n auto` gives its child PYTEST_XDIST_AUTO_NUM_WORKERS=<granted cpu>. An exclusive
   slots run also writes the `<lock>.holder` hint, so older versions waiting on the lock name who holds it.
 * Telemetry. One JSON line per run is appended to ~/.claude/state/orion-run.jsonl (ts, label, mode, cpu, ram_gb,
-  exclusive, wait_s, run_s, exit, reason, cpu_s, key). `cpu_s` is the whole tree's user + kernel CPU seconds (null when
+  exclusive, wait_s, run_s, exit, reason, cpu_s, peak_ram_gb, commit_free_gb, key). The two memory fields are measured
+  only (Windows; null elsewhere or when unreadable) and change nothing in who runs: `peak_ram_gb` is the peak memory of
+  the whole job, `commit_free_gb` the system commit headroom when the run starts. `cpu_s` is the whole tree's user + kernel CPU seconds (null when
   not measurable, never 0): Windows counts every process in the Job Object; POSIX counts only descendants that were
   waited for (orphans reparented to init are lost). `key` is the first 16 hex characters of SHA-256 over the resolved
   project folder and the full argv (a hash, so no command text, path or argument is stored). ORION_RUN_HOME replaces the home folder (settings file and telemetry; tests). A write
@@ -80,6 +82,9 @@ EXIT_INTERRUPTED = 130
 TERM_GRACE_S = 5.0
 HOLDER_READ_MAX = 4096
 HOLDER_FIELD_MAX = 200
+BYTES_PER_GB = 1024 ** 3
+UNKNOWN_COMMAND_HINT = ('orion-run: note: not a known test runner, so this run takes the whole machine; to let it share, '
+                        'declare --cpu N (and --ram GB) before "--".')
 
 if os.name == 'nt':
     import msvcrt
@@ -386,11 +391,46 @@ def _children_cpu_s():
         return None
 
 
+def read_commit_free_gb():
+    """System commit headroom in GB: (CommitLimit - CommitTotal) x PageSize from psapi GetPerformanceInfo
+    (PERFORMANCE_INFORMATION, counted in pages). Committing memory raises CommitTotal at once, touched or not. The
+    limit can grow with the page file, so this is a reading, not a ceiling. None when not Windows, when the call
+    fails or when the values make no sense; it never raises."""
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PerformanceInformation(ctypes.Structure):
+            _fields_ = ([('cb', wintypes.DWORD)]
+                        + [(name, ctypes.c_size_t) for name in (
+                            'CommitTotal', 'CommitLimit', 'CommitPeak', 'PhysicalTotal', 'PhysicalAvailable',
+                            'SystemCache', 'KernelTotal', 'KernelPaged', 'KernelNonpaged', 'PageSize')]
+                        + [(name, wintypes.DWORD) for name in ('HandleCount', 'ProcessCount', 'ThreadCount')])
+
+        psapi = ctypes.WinDLL('psapi', use_last_error=True)
+        psapi.GetPerformanceInfo.argtypes = [ctypes.POINTER(PerformanceInformation), wintypes.DWORD]
+        psapi.GetPerformanceInfo.restype = wintypes.BOOL
+        info = PerformanceInformation()
+        info.cb = ctypes.sizeof(info)
+        if not psapi.GetPerformanceInfo(ctypes.byref(info), info.cb):
+            return None
+        pages = info.CommitLimit - info.CommitTotal
+        if pages < 0 or not info.CommitLimit or not info.PageSize:
+            return None
+        return pages * info.PageSize / BYTES_PER_GB
+    except Exception:  # noqa: BLE001 - a measurement failure never fails a run
+        return None
+
+
 def run_command(argv, child_env=None, usage=None):
     """Run argv at low priority with stdin, stdout and stderr passed through; return its exit code. The whole tree
     is ended on return, error, Ctrl-C and SIGTERM. When `usage` (a dict) is given, usage['cpu_s'] is set on a normal end
     to the tree's user + kernel CPU seconds, or to None when it cannot be measured (no job, failed call, never 0); it is
-    left unset when the command was not found or the run was interrupted (the caller reads that as None too)."""
+    left unset when the command was not found or the run was interrupted (the caller reads that as None too).
+    usage['peak_ram_gb'] (the job's peak memory) follows the same rules and is None on POSIX;
+    usage['commit_free_gb'] is read before the command starts, so an interrupted run keeps it."""
     import orion_mutate as om
     exe = shutil.which(argv[0])
     if exe is None:
@@ -404,6 +444,8 @@ def run_command(argv, child_env=None, usage=None):
         kwargs.update(om.posix_group_kwargs(om.LOW_PRIORITY))
     _install_signal_handlers()
     before = _children_cpu_s() if os.name != 'nt' else None
+    if usage is not None:
+        usage['commit_free_gb'] = read_commit_free_gb()
     proc, job = om.spawn([exe, *argv[1:]], kwargs)
     try:
         code = proc.wait()
@@ -415,10 +457,13 @@ def run_command(argv, child_env=None, usage=None):
             end_tree(proc, job, graceful=True)  # leftovers of the group (workers, drivers) do not outlive the run
             after = _children_cpu_s()
             cpu = after - before if before is not None and after is not None else None
+            peak = None
         else:
             cpu = om.job_cpu_seconds(job)  # before close_job: the handle must be open
+            peak = om.job_peak_memory_bytes(job)
         if usage is not None:
             usage['cpu_s'] = cpu
+            usage['peak_ram_gb'] = peak / BYTES_PER_GB if peak else None
     finally:
         om.close_job(job)
     return code if code >= 0 else 128 - code
@@ -560,6 +605,9 @@ def run_slots_mode(command, label, command_text, args, settings, weight, timing)
     if _nested_in_slots_mode(lock):
         timing['run_start'] = time.monotonic()
         return run_command(command, usage=timing)  # inside a heavy run that holds the machine's resources: counts nothing extra
+    import run_slots
+    if weight.reason == run_slots.UNKNOWN_COMMAND_REASON:
+        print(UNKNOWN_COMMAND_HINT, file=sys.stderr, flush=True)
     sys.modules.setdefault('orion_run', sys.modules[__name__])  # run_admission imports orion_run: one set of exceptions
     import run_admission
     with run_admission.acquire_slots(weight, settings, label, args.wait_max * 60, args.poll, sys.stderr):
@@ -691,7 +739,10 @@ def main(argv=None):
         code = launch(command, label, command_text, args, settings, weight, timing)
     finally:
         end, started = time.monotonic(), timing['run_start']
-        cpu = timing.get('cpu_s')  # None unless the run ended normally and was measurable
+        # None unless the run got that far and the value was readable
+        measured = {name: round(value, 3) if isinstance(value, (int, float)) else None
+                    for name, value in ((name, timing.get(name))
+                                        for name in ('cpu_s', 'peak_ram_gb', 'commit_free_gb'))}
         write_telemetry({
             'ts': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'label': label,
             'mode': settings.heavy_run_mode, 'cpu': weight.cpu if weight else None,
@@ -699,7 +750,7 @@ def main(argv=None):
             'wait_s': round((started if started is not None else end) - timing['queued'], 3),
             'run_s': round(end - started, 3) if started is not None else 0.0, 'exit': code,
             'reason': sanitize(weight.reason, 120) if weight else None,
-            'cpu_s': round(cpu, 3) if isinstance(cpu, (int, float)) else None, 'key': key})
+            **measured, 'key': key})
     return code
 
 

@@ -29,7 +29,9 @@ How it does it:
 orion-run -- pytest tests/test_report.py -x
 orion-run -- dotnet test MyApp.Tests --filter Name~Login
 orion-run -- npx vitest run src/report.test.ts
-orion-run --cpu 4 -- ./my-parallel-tests.sh
+orion-run --cpu 1 -- python count_rows.py          # slots mode: a single-core script
+orion-run --cpu 2 --ram 2 -- node screenshot.mjs   # slots mode: a script that opens a browser (2 GB is an example, not measured)
+orion-run --cpu 4 -- ./my-parallel-tests.sh        # slots mode: a parallel script
 orion-run --exclusive --label nightly -- npx playwright test
 orion-run --wait-max 120 -- pytest -m slow
 ```
@@ -118,6 +120,16 @@ RAM declared per run is 0.5 GB per CPU slot unless you override it.
 | `--ram GB` | Declares the RAM of the run; above this machine's total RAM is an error (exit 2) |
 | `--exclusive` | Runs alone, whatever the inferred weight |
 
+**Unknown commands.** A command that is not a known test runner takes the whole machine, and `orion-run` says so in one line on stderr. To let it share, declare what it uses:
+
+| The script | Declare |
+|---|---|
+| Uses one core | `--cpu 1` (RAM: 0.5 GB) |
+| Opens a browser | `--cpu 2 --ram <GB>`: take the figure from `peak_ram_gb` of an earlier run of the same command |
+| Runs 4 workers in parallel | `--cpu 4`, plus `--ram GB` if they need more than 2 GB together |
+
+Declare what the run really uses: a figure that is too low lets other runs start beside it and can overload the machine (no memory left, or everything slowed down).
+
 ## 6. Waiting in line
 
 - Waiters are served first in, first out. A waiter keeps a ticket while it waits; the lock proves it is alive.
@@ -182,7 +194,16 @@ One JSON line per run, appended to `~/.claude/state/orion-run.jsonl` (`$ORION_RU
 | `exit` | Exit code `orion-run` returned |
 | `reason` | Why the weight was chosen, up to 120 characters; `null` in serial mode |
 | `cpu_s` | User plus kernel CPU seconds of the whole process tree, rounded to 3 decimals; `null` when it cannot be measured (never `0`) |
+| `peak_ram_gb` | Peak memory of the run's whole Job Object (Windows), in GB, rounded to 3 decimals; `null` on POSIX, when it cannot be read, and when the command never started (not found, or the wait in the queue ran out) |
+| `commit_free_gb` | System commit headroom (commit limit minus committed memory) when the run started, in GB, rounded to 3 decimals; `null` outside Windows, when it cannot be read, and when the command never started |
 | `key` | First 16 hex characters of a SHA-256 over the project folder and the full command; equal commands in one project share a key |
+
+The two memory fields are measured only: they change nothing in who runs when. GB means 1024^3 bytes.
+
+- `peak_ram_gb` is **committed** memory, not memory in use. The probe (`hooks/tests/test_orion_run_memory.py`) showed that 200 MB committed and never touched are counted, so the value can be above the RAM the run really used.
+- It is the highest total the whole job held at the same moment (not the largest process, and not an addition of processes that ran one after another); it keeps the peak of processes that already ended, and a nested run is included in the outer one. These are observations of the probe, not promises of the Windows documentation.
+- It is `null` when the command was not found, the run was interrupted, there is no Job Object, or the query fails. A process started outside the job is not counted.
+- `commit_free_gb` comes from `GetPerformanceInfo`. The commit limit can grow with the page file. A nested run reads its own value.
 
 How `cpu_s` is measured:
 - Windows: every process that was in the run's Job Object, including those that already ended.

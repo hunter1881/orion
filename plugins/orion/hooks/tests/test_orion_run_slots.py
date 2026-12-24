@@ -326,7 +326,8 @@ def test_ac7_fixed_worker_count_gets_the_cap_and_serial_mode_none(home, tmp_path
 
 # ------------------------------------------------------------------------------------------------ AC-9 telemetry
 
-FIELDS = {'ts', 'label', 'mode', 'cpu', 'ram_gb', 'exclusive', 'wait_s', 'run_s', 'exit', 'reason', 'cpu_s', 'key'}
+FIELDS = {'ts', 'label', 'mode', 'cpu', 'ram_gb', 'exclusive', 'wait_s', 'run_s', 'exit', 'reason', 'cpu_s', 'peak_ram_gb',
+          'commit_free_gb', 'key'}
 
 
 def test_ac9_slots_run_appends_one_row_with_every_field(home):
@@ -607,3 +608,53 @@ def test_stale_marker_of_a_killed_run_is_swept(home):
     code, _out, err = run_cli('--cpu', '1')
     assert code == 0, err
     assert not marker.exists()
+
+
+# ------------------------------------------------------------------------------------------ hint for an unknown command
+
+def hint_lines(err):
+    return [line for line in err.splitlines() if 'not a known test runner' in line]
+
+
+@pytest.mark.parametrize('flags', [(), ('--ram', '0')], ids=['no flags', 'ram only'])
+def test_unknown_command_gets_one_hint_line_and_nothing_else_changes(home, flags):
+    code, out, err = run_cli(*flags, command=[PYTHON, '-c', 'import sys;print("out");sys.exit(3)'])
+    assert (code, out) == (3, 'out\n')
+    assert err.splitlines() == [orion_run.UNKNOWN_COMMAND_HINT]
+    assert err.startswith('orion-run: ') and '--cpu N' in err and '--ram GB' in err
+
+
+@pytest.mark.parametrize('flags', [('--cpu', '1'), ('--cpu', str(BUDGET)), ('--cpu', str(BUDGET + 1)), ('--exclusive',)],
+                         ids=['cpu 1', 'cpu at budget', 'cpu above budget', 'exclusive'])
+def test_no_hint_when_the_caller_declared_the_weight(home, flags):
+    code, _out, err = run_cli(*flags)
+    assert code == 0 and not hint_lines(err), err
+
+
+def test_no_hint_in_serial_mode(isolated_run_home):
+    code, _out, err = run_cli()
+    assert code == 0 and not hint_lines(err), err
+
+
+@pytest.mark.parametrize('args', [(), ('-m', 'slow'), ('test_x.py',), ('--version',)],
+                         ids=['full suite', 'slow tests', 'shared run', 'listing flag'])
+def test_no_hint_for_a_known_test_runner(home, tmp_path, args):
+    code, _out, err = run_cli(command=[PYTHON, '-m', 'pytest', *args], cwd=fake_pytest_dir(tmp_path))
+    assert code == 0 and not hint_lines(err), err
+
+
+def test_no_hint_for_a_heavy_command_of_the_project(home, tmp_path):
+    project = tmp_path / 'project'
+    write_user_config(project, {'heavy_commands': ['render-all']})  # <project>/.claude/orion.json
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(project))
+    code, _out, err = run_cli(command=[PYTHON, '-c', 'pass', 'render-all'], env=env)
+    assert code == 0 and not hint_lines(err), err
+    assert telemetry_rows(home)[0]['exclusive'] is True
+
+
+def test_no_hint_from_a_nested_run(home, tmp_path):
+    other_home = tmp_path / 'other-home'
+    other_home.mkdir()
+    code, out, err = run_cli('--exclusive', command=[PYTHON, '-c', NESTED, RUN, 'slots', str(other_home)])
+    assert code == 0 and 'rc=0' in out, (out, err)
+    assert not hint_lines(out) and not hint_lines(err), (out, err)

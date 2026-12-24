@@ -351,6 +351,26 @@ class ApplyOverridesTest(unittest.TestCase):
                 self.assertIn('--', str(caught.exception))
 
 
+class UnknownCommandReasonTest(unittest.TestCase):
+    def unknown(self):
+        return run_slots.infer_weight(['my-script'], SETTINGS, {})
+
+    def test_only_an_unrecognised_command_has_the_reason(self):
+        reason = run_slots.UNKNOWN_COMMAND_REASON
+        self.assertEqual(self.unknown().reason, reason)
+        self.assertNotEqual(run_slots.infer_weight(['pytest'], SETTINGS, {}).reason, reason)  # full suite
+        heavy = run_slots.infer_weight(['my-script'], SETTINGS, {'heavy_commands': ['my-script']})
+        self.assertNotEqual(heavy.reason, reason)
+
+    def test_ram_keeps_the_reason_and_cpu_or_exclusive_replace_it(self):
+        reason = run_slots.UNKNOWN_COMMAND_REASON
+        self.assertEqual(run_slots.apply_overrides(self.unknown(), ram=1, settings=SETTINGS).reason, reason)
+        for kwargs in ({'cpu': 1}, {'cpu': BUDGET + 1}, {'exclusive': True}):
+            with self.subTest(kwargs=kwargs):
+                weight = run_slots.apply_overrides(self.unknown(), settings=SETTINGS, **kwargs)
+                self.assertNotEqual(weight.reason, reason)
+
+
 class XdistWorkersTest(TempCase):
     """Round-1 finding M2: every -n form, the ini addopts and PYTEST_ADDOPTS give the right weight; unreadable ->
     exclusive."""
