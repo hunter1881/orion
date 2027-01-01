@@ -327,7 +327,7 @@ def test_ac7_fixed_worker_count_gets_the_cap_and_serial_mode_none(home, tmp_path
 # ------------------------------------------------------------------------------------------------ AC-9 telemetry
 
 FIELDS = {'ts', 'label', 'mode', 'cpu', 'ram_gb', 'exclusive', 'wait_s', 'run_s', 'exit', 'reason', 'cpu_s', 'peak_ram_gb',
-          'commit_free_gb', 'key'}
+          'commit_free_gb', 'key', 'wait_by'}
 
 
 def test_ac9_slots_run_appends_one_row_with_every_field(home):
@@ -658,3 +658,246 @@ def test_no_hint_from_a_nested_run(home, tmp_path):
     code, out, err = run_cli('--exclusive', command=[PYTHON, '-c', NESTED, RUN, 'slots', str(other_home)])
     assert code == 0 and 'rc=0' in out, (out, err)
     assert not hint_lines(out) and not hint_lines(err), (out, err)
+
+
+# ------------------------------------------------------------------------------------------ wait causes in the telemetry
+
+def test_wait_by_of_a_run_that_waited_adds_up_to_wait_s(home, started, tmp_path):
+    start(started, hold_command(tmp_path, 'a', 2), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    code, _out, err = run_cli('--cpu', '1', '--label', 'waiter')
+    assert code == 0, err
+    row = next(r for r in telemetry_rows(home) if r['label'] == 'waiter')
+    assert list(row['wait_by']) == ['lock'] and row['wait_by']['lock'] > 0.5, row
+    assert row['wait_by']['lock'] == round(row['wait_by']['lock'], 3)
+    assert -0.002 <= row['wait_s'] - sum(row['wait_by'].values()) < 1.0, row  # the tries, start-up and one 0.1 s poll
+
+
+def test_wait_by_is_empty_for_a_run_that_did_not_wait(home):
+    assert run_cli('--cpu', '1', '--ram', '0')[0] == 0
+    assert telemetry_rows(home)[0]['wait_by'] == {}
+
+
+def test_wait_by_is_recorded_when_the_run_gives_up(home, started, tmp_path):
+    start(started, hold_command(tmp_path, 'a', 8), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    assert run_cli('--wait-max', '0.01', '--cpu', '1')[0] == 75
+    row = telemetry_rows(home)[-1]
+    assert row['exit'] == 75 and list(row['wait_by']) == ['lock'] and 0.4 <= row['wait_by']['lock'] <= row['wait_s'] + 0.002
+
+
+def test_wait_by_is_recorded_when_the_wait_is_interrupted(home, started, tmp_path, monkeypatch):
+    start(started, hold_command(tmp_path, 'a', 8), '--exclusive')
+    wait_for(tmp_path / 'a.pid')
+    real_sleep = time.sleep
+
+    def interrupted_sleep(_seconds):
+        real_sleep(0.3)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(time, 'sleep', interrupted_sleep)
+    code = orion_run.main(['--cpu', '1', '--', PYTHON, '-c', 'pass'])
+    monkeypatch.setattr(time, 'sleep', real_sleep)
+    row = telemetry_rows(home)[-1]
+    assert code == row['exit'] == 130 and row['run_s'] == 0.0
+    assert list(row['wait_by']) == ['lock'] and 0.25 <= row['wait_by']['lock'] <= row['wait_s'] + 0.002
+
+
+def test_wait_by_is_null_in_serial_mode(isolated_run_home):
+    assert run_cli()[0] == 0
+    assert telemetry_rows(isolated_run_home)[0]['wait_by'] is None
+
+
+def test_wait_by_is_null_for_a_nested_run(home, tmp_path):
+    code, out, err = run_cli('--exclusive', '--label', 'parent', command=nested_parent(tmp_path, 'slots'))
+    assert code == 0 and 'rc=0' in out, (out, err)
+    nested, parent = telemetry_rows(home)
+    assert parent['label'] == 'parent' and parent['wait_by'] == {}
+    assert nested['mode'] == 'slots' and nested['wait_by'] is None
+
+
+# ------------------------------------------------------------------------------------------ hint for a badly sized run
+
+def sized(**changes):
+    """size_hint of a run that fits its declaration (2 CPU, 4 GB, 10 s, budget 4, 32 GB machine) with the changes."""
+    values = dict(cpu=2, ram_gb=4.0, cpu_budget=4, total_gb=32.0, margin_gb=2.0, exit_code=0, run_s=10.0,
+                  cpu_s=20.0, peak_ram_gb=4.0)
+    values.update(changes)
+    return orion_run.size_hint(**values)
+
+
+def advice(line):
+    return line.split('next time declare ')[1].rstrip('.')
+
+
+def test_size_hint_is_silent_for_a_run_that_fits():
+    assert sized() is None
+
+
+def test_size_hint_ram_above_at_the_limit_and_below_it():
+    assert advice(sized(peak_ram_gb=5.0)) == '--cpu 2 --ram 5'
+    assert sized(peak_ram_gb=4.999) is None
+    assert advice(sized(ram_gb=1.4, peak_ram_gb=2.4)) == '--cpu 2 --ram 2.5'  # 2.4 - 1.4 is below 1.0 in binary floats
+    assert advice(sized(peak_ram_gb=5.001, exit_code=1, run_s=0.5, cpu_s=None)) == '--cpu 2 --ram 5.5'  # any exit, any length
+
+
+def test_size_hint_cores_above_at_the_limit_and_below_it():
+    assert sized(cpu_s=30.0) is None  # exactly 1.0 above is not "more than"
+    assert advice(sized(cpu_s=30.01)) == '--cpu 4 --ram 4'
+    assert advice(sized(cpu_s=30.01, exit_code=1)) == '--cpu 4 --ram 4'
+    assert sized(cpu_s=39.9, run_s=9.999) is None
+
+
+def test_size_hint_ram_below_at_the_limit_and_below_it():
+    assert advice(sized(peak_ram_gb=2.0)) == '--cpu 2 --ram 2'
+    assert advice(sized(peak_ram_gb=1.2)) == '--cpu 2 --ram 1.5'
+    assert sized(peak_ram_gb=2.001) is None
+    assert sized(peak_ram_gb=2.0, run_s=9.999, cpu_s=None) is None
+    assert sized(peak_ram_gb=2.0, exit_code=1) is None
+
+
+def test_size_hint_never_suggests_a_lower_cpu():
+    assert sized(cpu=4, cpu_s=1.0) is None
+    assert advice(sized(cpu=4, cpu_s=1.0, peak_ram_gb=1.0)) == '--cpu 4 --ram 1'
+
+
+def test_size_hint_both_options_and_the_wording():
+    line = sized(cpu_s=34.0, peak_ram_gb=5.2)
+    assert line == ('orion-run: note: this run measured 5.2 GB peak committed memory (declared 4 GB) and 3.4 cores on '
+                    'average (declared 2); next time declare --cpu 4 --ram 5.5.')
+
+
+@pytest.mark.parametrize('changes', [{'peak_ram_gb': None, 'cpu_s': None}, {'peak_ram_gb': None},
+                                     {'cpu_s': None}, {'run_s': 0.0}], ids=['both null', 'no peak', 'no cpu', 'no time'])
+def test_size_hint_a_null_measurement_skips_its_rule(changes):
+    assert sized(**changes) is None
+
+
+def test_size_hint_null_peak_keeps_the_cpu_rule_and_the_reverse():
+    assert advice(sized(peak_ram_gb=None, cpu_s=35.0)) == '--cpu 4 --ram 4'
+    assert advice(sized(cpu_s=None, peak_ram_gb=6.0)) == '--cpu 2 --ram 6'
+
+
+@pytest.mark.parametrize('changes', [{'cpu_s': 41.0}, {'peak_ram_gb': 31.8, 'total_gb': 31.9},
+                                     {'peak_ram_gb': 40.0, 'cpu_s': 35.0}],
+                         ids=['cores above the budget', 'rounded RAM above the total', 'peak above the total'])
+def test_size_hint_says_exclusive_when_the_figure_cannot_be_declared(changes):
+    line = sized(**changes)
+    assert advice(line) == '--exclusive (above the CPU budget, or above the total RAM with the margin)', line
+    assert '--cpu' not in line and '--ram' not in line
+
+
+def test_size_hint_at_the_budget_and_total_is_still_declared():
+    assert advice(sized(cpu_s=40.0)) == '--cpu 4 --ram 4'
+    assert advice(sized(peak_ram_gb=30.0)) == '--cpu 2 --ram 30'  # plus the margin of 2: exactly the total
+    assert advice(sized(peak_ram_gb=30.001)).startswith('--exclusive ')
+    assert advice(sized(ram_gb=30.5, peak_ram_gb=30.5, cpu_s=35.0)).startswith('--exclusive ')  # kept RAM counts
+    assert advice(sized(peak_ram_gb=40.0, total_gb=None)) == '--cpu 2 --ram 40'
+
+
+def size_lines(err):
+    return [line for line in err.splitlines() if 'next time declare' in line]
+
+
+def run_main_measuring(monkeypatch, capfd, flags, code=3, peak=3.2, raises=None):
+    """A real slots run through main(), with the measured peak replaced (POSIX measures none)."""
+    real_run = orion_run.run_command
+
+    def measured(command, child_env=None, usage=None):
+        result = real_run(command, child_env, usage)
+        usage['peak_ram_gb'] = peak
+        if raises:
+            raise raises
+        return result
+
+    monkeypatch.setattr(orion_run, 'run_command', measured)
+    script = f'import sys;print("out");sys.exit({code})'
+    result = orion_run.main([*flags, '--', PYTHON, '-c', script])
+    out, err = capfd.readouterr()
+    return result, out.replace('\r', ''), err
+
+
+def test_a_badly_sized_shared_run_prints_one_line_and_nothing_else_changes(home, monkeypatch, capfd):
+    code, out, err = run_main_measuring(monkeypatch, capfd, ['--cpu', '1', '--ram', '0'])
+    assert (code, out) == (3, 'out\n')
+    assert err.splitlines() == ['orion-run: note: this run measured 3.2 GB peak committed memory (declared 0 GB); '
+                                'next time declare --cpu 1 --ram 3.5.']
+    assert telemetry_rows(home)[-1]['peak_ram_gb'] == 3.2
+
+
+@pytest.mark.parametrize('flags', [('--exclusive',), ('--cpu', str(BUDGET + 1))], ids=['exclusive', 'above budget'])
+def test_no_size_hint_for_an_exclusive_run(home, monkeypatch, capfd, flags):
+    code, _out, err = run_main_measuring(monkeypatch, capfd, [*flags, '--ram', '0'])
+    assert code == 3 and not size_lines(err), err
+
+
+def test_no_size_hint_in_serial_mode(isolated_run_home, monkeypatch, capfd):
+    code, _out, err = run_main_measuring(monkeypatch, capfd, [])
+    assert code == 3 and not size_lines(err), err
+
+
+def test_no_size_hint_for_an_interrupted_run(home, monkeypatch, capfd):
+    code, _out, err = run_main_measuring(monkeypatch, capfd, ['--cpu', '1', '--ram', '0'], raises=KeyboardInterrupt)
+    assert code == 130 and not size_lines(err), err
+
+
+def test_no_size_hint_from_a_nested_run(home, monkeypatch, capfd):
+    monkeypatch.setattr(orion_run, '_nested_in_slots_mode', lambda lock: True)
+    code, _out, err = run_main_measuring(monkeypatch, capfd, ['--cpu', '1', '--ram', '0'])
+    assert code == 3 and telemetry_rows(home)[-1]['wait_by'] is None and not size_lines(err), err
+
+
+def test_a_failing_size_hint_keeps_the_exit_code_and_the_row(home, monkeypatch, capfd):
+    def broken(**_values):
+        raise RuntimeError('boom')
+
+    monkeypatch.setattr(orion_run, 'size_hint', broken)
+    code, out, err = run_main_measuring(monkeypatch, capfd, ['--cpu', '1', '--ram', '0'])
+    assert (code, out, err) == (3, 'out\n', '')
+    assert telemetry_rows(home)[-1]['exit'] == 3
+
+
+def follow_the_hint(home, monkeypatch, capfd, *, ram, peak, cores, total=32.0):
+    """A real slots run declaring --cpu 2 --ram `ram` through main(), made to look 60 s long with `cores` cores on
+    average and `peak` GB on a `total` GB machine; returns the advised options and the Weight they give next time."""
+    real_run = orion_run.run_command
+
+    def measured(command, child_env=None, usage=None):
+        result = real_run(command, child_env, usage)
+        usage['run_start'] -= 60.0
+        usage.update(cpu_s=60.0 * cores, peak_ram_gb=peak)
+        return result
+
+    monkeypatch.setattr(orion_run, 'run_command', measured)
+    monkeypatch.setattr(orion_run, 'total_ram_gb', lambda: total)
+    monkeypatch.setattr(orion_run, 'read_commit_free_gb', lambda: None)
+    import run_admission
+    monkeypatch.setattr(run_admission, 'read_available_ram_gb', lambda: 100.0)  # this run itself is always admitted
+    command = [PYTHON, '-c', 'pass']
+    assert orion_run.main(['--cpu', '2', '--ram', ram, '--', *command]) == 0
+    lines = size_lines(capfd.readouterr()[1])
+    assert len(lines) == 1, lines
+    options = advice(lines[0])
+    if options.startswith('--exclusive'):
+        return options, None
+    settings, project_config = orion_run.load_run_settings(str(home))
+    weight, problem = orion_run.slots_weight(command, orion_run.parse_args(options.split()), settings, project_config)
+    assert problem is None, problem
+    return options, weight
+
+
+@pytest.mark.skipif(BUDGET < 4, reason='needs a budget of 4 slots')
+@pytest.mark.parametrize('ram, peak, cores, next_cpu, next_ram', [('8', 8.0, 3.5, 4, 8.0), ('0', 3.2, 1.0, 2, 3.5)],
+                         ids=['only the cores were off', 'only the RAM was off'])
+def test_following_the_hint_gives_a_shared_run_of_that_size(home, monkeypatch, capfd, ram, peak, cores, next_cpu,
+                                                            next_ram):
+    options, weight = follow_the_hint(home, monkeypatch, capfd, ram=ram, peak=peak, cores=cores)
+    assert weight is not None and not weight.exclusive, options
+    assert (weight.cpu, weight.ram_gb) == (next_cpu, next_ram), f'NEXT WEIGHT LOSES THE HINT: {options}'
+
+
+@pytest.mark.parametrize('ram, peak, cores', [('8', 30.2, 2.0), ('30.5', 30.5, 3.5)],
+                         ids=['peak near the total', 'kept RAM near the total'])
+def test_the_hint_never_suggests_ram_that_cannot_be_admitted(home, monkeypatch, capfd, ram, peak, cores):
+    options, _weight = follow_the_hint(home, monkeypatch, capfd, ram=ram, peak=peak, cores=cores)
+    assert options.startswith('--exclusive'), f'SUGGESTED RAM CAN NEVER BE ADMITTED: {options}'

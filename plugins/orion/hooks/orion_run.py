@@ -20,13 +20,20 @@ killed session left test workers and browser drivers behind. This command is the
   exclusive. A slots run for `pytest -n auto` gives its child PYTEST_XDIST_AUTO_NUM_WORKERS=<granted cpu>. An exclusive
   slots run also writes the `<lock>.holder` hint, so older versions waiting on the lock name who holds it.
 * Telemetry. One JSON line per run is appended to ~/.claude/state/orion-run.jsonl (ts, label, mode, cpu, ram_gb,
-  exclusive, wait_s, run_s, exit, reason, cpu_s, peak_ram_gb, commit_free_gb, key). The two memory fields are measured
+  exclusive, wait_s, wait_by, run_s, exit, reason, cpu_s, peak_ram_gb, commit_free_gb, key). `wait_by` splits the wait of
+  a slots run into seconds per cause (ram, ram_recent, cpu, queue, lock, admission; see run_admission.py): {} when no
+  wait was recorded, null in serial mode and for a nested run. The two memory fields are measured
   only (Windows; null elsewhere or when unreadable) and change nothing in who runs: `peak_ram_gb` is the peak memory of
   the whole job, `commit_free_gb` the system commit headroom when the run starts. `cpu_s` is the whole tree's user + kernel CPU seconds (null when
   not measurable, never 0): Windows counts every process in the Job Object; POSIX counts only descendants that were
   waited for (orphans reparented to init are lost). `key` is the first 16 hex characters of SHA-256 over the resolved
   project folder and the full argv (a hash, so no command text, path or argument is stored). ORION_RUN_HOME replaces the home folder (settings file and telemetry; tests). A write
   error never fails the run.
+* Size hint. After a shared slots run that was not nested or interrupted, one `orion-run: note:` line on stderr (size_hint)
+  gives the measured figure when the declaration was far off: peak committed memory 1 GB or more above --ram, or (in
+  runs of 10 s or more) average cores more than 1 above --cpu, or, on exit 0, a peak 2 GB or more below --ram. It never
+  suggests a lower --cpu, always gives both --cpu and --ram, says --exclusive when the cores are above the CPU budget or
+  the RAM plus `ram_margin_gb` is above the total RAM, and changes neither stdout nor the exit code.
 * Project file. The project's `.claude/orion.json` (heavy_commands, heavy_run_mode) is found by project_lookup:
   CLAUDE_PROJECT_DIR, else the nearest ancestor of the current folder that holds one (never the user's own file in the
   home folder; the walk ends at a `.git` folder or file; a git worktree without its own file uses its main checkout's),
@@ -85,6 +92,12 @@ HOLDER_FIELD_MAX = 200
 BYTES_PER_GB = 1024 ** 3
 UNKNOWN_COMMAND_HINT = ('orion-run: note: not a known test runner, so this run takes the whole machine; to let it share, '
                         'declare --cpu N (and --ram GB) before "--".')
+# thresholds of the size hint (size_hint): how far the measurement must be from the declaration
+HINT_RAM_OVER_GB = 1.0  # peak this much or more above the declared RAM
+HINT_RAM_UNDER_GB = 2.0  # peak this much or more below it (successful, long runs only)
+HINT_CORES_OVER = 1.0  # average cores more than this above the declared CPU (long runs only)
+HINT_MIN_RUN_S = 10.0  # shorter runs do not show their average cores or their real peak
+HINT_RAM_STEP_GB = 0.5  # the suggested --ram is the peak rounded up to this
 
 if os.name == 'nt':
     import msvcrt
@@ -610,7 +623,9 @@ def run_slots_mode(command, label, command_text, args, settings, weight, timing)
         print(UNKNOWN_COMMAND_HINT, file=sys.stderr, flush=True)
     sys.modules.setdefault('orion_run', sys.modules[__name__])  # run_admission imports orion_run: one set of exceptions
     import run_admission
-    with run_admission.acquire_slots(weight, settings, label, args.wait_max * 60, args.poll, sys.stderr):
+    timing['wait_by'] = {}
+    with run_admission.acquire_slots(weight, settings, label, args.wait_max * 60, args.poll, sys.stderr,
+                                     wait_by=timing['wait_by']):
         timing['run_start'] = time.monotonic()
         with _slots_marker(lock, sys.stderr):
             if weight.exclusive:
@@ -677,6 +692,37 @@ def slots_weight(command, args, settings, project_config):
         return None, str(error)
 
 
+def size_hint(*, cpu, ram_gb, cpu_budget, total_gb, margin_gb, exit_code, run_s, cpu_s, peak_ram_gb):
+    """The line to print after a shared run whose declared size was far from what it used, else None. Pure: `cpu` and
+    `ram_gb` are the declared (or inferred) weight; a None measurement skips its rule. It never suggests a lower --cpu,
+    because an average hides peaks. It always gives both --cpu and --ram (the declared value for the one that was
+    right), since either option alone changes the other's default. A pair that would not be shared (cores above the CPU
+    budget, or RAM plus `margin_gb` above the total RAM, which is never admitted) is replaced by --exclusive."""
+    long_run = run_s >= HINT_MIN_RUN_S
+    measured = []
+    ram = cores = None
+    if peak_ram_gb is not None:
+        over = round(peak_ram_gb - ram_gb, 3)  # rounded: 2.4 - 1.4 must count as 1.0
+        under = exit_code == 0 and long_run and -over >= HINT_RAM_UNDER_GB
+        if over >= HINT_RAM_OVER_GB or under:
+            ram = math.ceil(peak_ram_gb / HINT_RAM_STEP_GB) * HINT_RAM_STEP_GB
+            measured.append(f'{peak_ram_gb:.1f} GB peak committed memory (declared {ram_gb:g} GB)')
+    if cpu_s is not None and long_run:
+        average = round(cpu_s / run_s, 3)
+        if average - cpu > HINT_CORES_OVER:
+            cores = math.ceil(average)
+            measured.append(f'{average:.1f} cores on average (declared {cpu})')
+    if not measured:
+        return None
+    cores = cpu if cores is None else cores
+    ram = ram_gb if ram is None else ram
+    if cores > cpu_budget or (total_gb is not None and ram + margin_gb > total_gb):
+        options = '--exclusive (above the CPU budget, or above the total RAM with the margin)'
+    else:
+        options = f'--cpu {cores} --ram {ram:g}'
+    return f'orion-run: note: this run measured {" and ".join(measured)}; next time declare {options}.'
+
+
 def launch(command, label, command_text, args, settings, weight, timing):
     try:
         if weight is None:
@@ -689,6 +735,7 @@ def launch(command, label, command_text, args, settings, weight, timing):
         print(f'orion-run: {error}', file=sys.stderr)
         return EXIT_USAGE
     except (KeyboardInterrupt, Terminated):
+        timing['interrupted'] = True
         print('orion-run: interrupted; the command and its tree were ended.', file=sys.stderr)
         return EXIT_INTERRUPTED
     except OSError as error:
@@ -743,14 +790,28 @@ def main(argv=None):
         measured = {name: round(value, 3) if isinstance(value, (int, float)) else None
                     for name, value in ((name, timing.get(name))
                                         for name in ('cpu_s', 'peak_ram_gb', 'commit_free_gb'))}
+        waited = timing.get('wait_by')  # None in serial mode and for a nested run
         write_telemetry({
             'ts': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'label': label,
             'mode': settings.heavy_run_mode, 'cpu': weight.cpu if weight else None,
             'ram_gb': weight.ram_gb if weight else None, 'exclusive': weight.exclusive if weight else True,
             'wait_s': round((started if started is not None else end) - timing['queued'], 3),
+            'wait_by': None if waited is None else {cause: round(seconds, 3) for cause, seconds in waited.items()},
             'run_s': round(end - started, 3) if started is not None else 0.0, 'exit': code,
             'reason': sanitize(weight.reason, 120) if weight else None,
             **measured, 'key': key})
+        # only a shared slots run that was not nested (wait_by is set), started and was not interrupted
+        if weight and not weight.exclusive and waited is not None and started is not None \
+                and not timing.get('interrupted'):
+            try:  # after the row: a failing hint loses nothing and never changes the exit code
+                hint = size_hint(cpu=weight.cpu, ram_gb=weight.ram_gb, cpu_budget=settings.cpu_slots,
+                                 total_gb=total_ram_gb(), margin_gb=settings.ram_margin_gb, exit_code=code,
+                                 run_s=end - started,
+                                 cpu_s=measured['cpu_s'], peak_ram_gb=measured['peak_ram_gb'])
+                if hint:
+                    print(hint, file=sys.stderr, flush=True)
+            except Exception:  # noqa: BLE001 - see above
+                pass
     return code
 
 

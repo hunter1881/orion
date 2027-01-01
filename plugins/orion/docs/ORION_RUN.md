@@ -130,6 +130,26 @@ RAM declared per run is 0.5 GB per CPU slot unless you override it.
 
 Declare what the run really uses: a figure that is too low lets other runs start beside it and can overload the machine (no memory left, or everything slowed down).
 
+### The size note after a run
+
+When a shared run used something far from what it declared, `orion-run` prints one line on stderr when it ends, for example:
+
+```text
+orion-run: note: this run measured 1.2 GB peak committed memory (declared 0 GB); next time declare --cpu 1 --ram 1.5.
+```
+
+| It prints when | It suggests |
+|---|---|
+| Peak memory is 1 GB or more above the declared RAM | A higher `--ram` |
+| Average cores are more than 1 above the declared slots, in a run of 10 seconds or more | A higher `--cpu` |
+| Peak memory is 2 GB or more below the declared RAM, in a run of 10 seconds or more that ended with exit 0 | A lower `--ram` |
+| The figure to declare is above the CPU budget, or that RAM plus `ram_margin_gb` is above the total RAM | `--exclusive` |
+
+- It always gives `--cpu` and `--ram` together, because `--cpu` alone resets the RAM to 0.5 GB per slot. The one that was right keeps its declared value.
+- It never suggests a lower `--cpu`: the measurement is an average and hides short peaks.
+- It describes that run only. The same command with other inputs can need more.
+- Exclusive, nested and interrupted runs, and serial mode, never print it. The exit code and the command's stdout do not change.
+
 ## 6. Waiting in line
 
 - Waiters are served first in, first out. A waiter keeps a ticket while it waits; the lock proves it is alive.
@@ -190,6 +210,7 @@ One JSON line per run, appended to `~/.claude/state/orion-run.jsonl` (`$ORION_RU
 | `ram_gb` | RAM declared; `null` in serial mode |
 | `exclusive` | `true` when the run was alone (always in serial mode) |
 | `wait_s` | Seconds in line before the command started |
+| `wait_by` | The wait split into seconds per cause, for example `{"ram_recent": 12.1, "queue": 4.0}`; `{}` when it started at once, `null` in serial mode and for a nested run |
 | `run_s` | Seconds the command ran; `0` when it never started |
 | `exit` | Exit code `orion-run` returned |
 | `reason` | Why the weight was chosen, up to 120 characters; `null` in serial mode |
@@ -204,6 +225,19 @@ The two memory fields are measured only: they change nothing in who runs when. G
 - It is the highest total the whole job held at the same moment (not the largest process, and not an addition of processes that ran one after another); it keeps the peak of processes that already ended, and a nested run is included in the outer one. These are observations of the probe, not promises of the Windows documentation.
 - It is `null` when the command was not found, the run was interrupted, there is no Job Object, or the query fails. A process started outside the job is not counted.
 - `commit_free_gb` comes from `GetPerformanceInfo`. The commit limit can grow with the page file. A nested run reads its own value.
+
+Causes in `wait_by` (measured only; they change nothing in who runs when):
+
+| Cause | The run waited because |
+|---|---|
+| `ram` | The free RAM read at that moment was below what it needs (declared RAM plus the margin) |
+| `ram_recent` | There was enough free RAM, but part of it is reserved for runs started in the last 30 seconds |
+| `cpu` | Not enough CPU slots were free |
+| `queue` | It was behind the head of the queue |
+| `lock` | The heavy-run lock was held by another run |
+| `admission` | Another `orion-run` was deciding at that moment |
+
+The time between two tries goes to the cause of the first one. Each try stops at the first check that fails, in this order: `admission`, `queue` (when the run or the head needs the machine alone), `ram` or `ram_recent`, `lock`, `cpu`, `queue`. So only one cause is stored even when several apply: a run can show `ram` while another run also holds the lock, and the RAM figures are an upper bound. The sum can be a little below `wait_s`: the time of the tries themselves is not counted, nor a delay under 0.05 seconds entering one.
 
 How `cpu_s` is measured:
 - Windows: every process that was in the run's Job Object, including those that already ended.
