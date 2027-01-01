@@ -1,6 +1,6 @@
 # Decision: learn per-command weights from measured CPU use (2026-12-14)
 
-**Status:** accepted, step 1 in progress.
+**Status:** step 1 done and kept; step 2 dropped on 2026-12-31 (see "Outcome").
 **Decided by:** the maintainer, 2026-12-14.
 **Change:** `orion-run` measures the CPU a whole run uses, records it, and (step 2) uses it as the weight of the next run of the same command in `slots` mode.
 
@@ -32,3 +32,10 @@ Measured 2 to 14 December 2026 in real use, `slots` mode:
 - A bursty run (4 s averaging 2 cores) may peak much higher: accepted for short runs.
 - On POSIX, descendants orphaned before the end are not counted. On Windows a process that breaks away from the job is not counted.
 - A wrong low weight can freeze the machine again: that is the reason for the two steps.
+
+## Outcome (2026-12-31)
+Step 2 was dropped by the maintainer after one week of data (24 to 31 December 2026, one machine):
+- 98 % of 5,683 runs declared `--cpu`. Only 43 ran exclusive, and only 9 of those had two earlier runs of the same command to learn from.
+- The other pending idea, half the budget for unknown commands, was dropped too: 10 such runs in the week.
+- 35 of the 60 hours of waits over one minute came with CPU slots free. Memory was the likely cause, but the log did not store it.
+- Instead, each telemetry row now stores the wait per cause (`wait_by`), and a run whose declared size was far off prints the measured figure.

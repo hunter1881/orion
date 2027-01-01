@@ -31,6 +31,14 @@ the decision is made and the locks are taken there, so no two waiters decide on 
 * Messages to `stream`: once when the run starts waiting, then at most every MESSAGE_EVERY_S seconds, naming what it
   waits for. After wait_max_s it raises orion_run.LockTimeout (wait_max_s = 0: exactly one try). A lock file that cannot be
   used raises orion_run.LockError. Both carry a "Fix:" hint.
+* Wait causes. `wait_by`, an optional dict of the caller, collects the seconds waited per cause; it is measured only and
+  decides nothing. The time from a missed try to the next try goes to the cause of the missed try: `ram` (the live
+  reading alone is below what this run needs), `ram_recent` (the live reading is enough, only the recent admissions
+  block it), `cpu` (slots), `queue` (behind the head ticket), `lock` (the legacy lock is held), `admission` (the
+  admission section was busy; here the time blocked inside the missed try counts too). The time blocked entering the
+  section of a try that then gets in also goes to `admission`, from ADMISSION_CHARGE_MIN_S on. A run that gives up or is
+  interrupted keeps what it waited for so far; a run admitted at its first try leaves the dict empty unless it was
+  blocked entering the section.
 
 Not done here (done by orion_run.py): the holder hint file, ORION_HEAVY_LOCK_HELD and the held marker for nested runs,
 telemetry, xdist. NOTE: orion_run.py runs as `__main__`, so it registers itself as sys.modules['orion_run'] before importing
@@ -77,6 +85,7 @@ MESSAGE_EVERY_S = 30.0
 LABEL_MAX = 80
 GB = float(1 << 30)
 MIN_POLL_S = 0.01
+ADMISSION_CHARGE_MIN_S = 0.05  # entering the section faster than this is not a wait (wait_by)
 MEMINFO = '/proc/meminfo'
 
 
@@ -259,7 +268,20 @@ def write_recent(directory, entries):
 # ---------------------------------------------------------------------------------------------- acquisition
 
 class _Wait(Exception):
-    """One try missed; the text says what the run waits for."""
+    """One try missed; the text says what the run waits for, `cause` is its key in wait_by (module docstring)."""
+
+    def __init__(self, cause, text):
+        super().__init__(text)
+        self.cause = cause
+
+
+def _charge(wait_by, pending, now):
+    """Add the time since `pending` (cause, start), if any, to wait_by. Measured only: it never raises into the run."""
+    if wait_by is None or pending is None:
+        return
+    with contextlib.suppress(Exception):
+        cause, start = pending
+        wait_by[cause] = wait_by.get(cause, 0.0) + max(0.0, now - start)
 
 
 class _Run:
@@ -346,25 +368,26 @@ class _Run:
         head_demand = demand_from_info(ahead[0].info, self.count) if ahead else None
         me = self.demand
         if head_demand is not None and (me.exclusive or head_demand.exclusive):
-            raise _Wait(head_reason(head_demand))
+            raise _Wait('queue', head_reason(head_demand))
         recent = load_recent(self.directory, now_wall)
         available = None if me.exclusive else self.read_ram()  # an exclusive run is alone: no RAM wait (decision 2026-11-30)
         recent_gb = sum(e['ram_gb'] for e in recent)
         ram_free = None if available is None else available - recent_gb
         need = me.ram_gb + self.margin
         if ram_free is not None and ram_free < need:
-            raise _Wait(ram_reason(ram_free, recent_gb, need, me.ram_gb, self.margin))
+            raise _Wait('ram' if available < need else 'ram_recent',
+                        ram_reason(ram_free, recent_gb, need, me.ram_gb, self.margin))
         if not self.take_legacy(shared=not me.exclusive):
-            raise _Wait(self.legacy_reason())
+            raise _Wait('lock', self.legacy_reason())
         try:
             if not me.exclusive:
                 free = self.free_slots()
                 if free < me.cpu:
-                    raise _Wait(f'CPU slots: {free} of {self.count} free, {me.cpu} needed')
+                    raise _Wait('cpu', f'CPU slots: {free} of {self.count} free, {me.cpu} needed')
                 if head_demand is not None and head_blocks(me, head_demand, free, ram_free, self.margin):
-                    raise _Wait(head_reason(head_demand))
+                    raise _Wait('queue', head_reason(head_demand))
                 if self.slots.try_take(me.cpu) is None:
-                    raise _Wait(f'CPU slots: fewer than {me.cpu} of {self.count} free')
+                    raise _Wait('cpu', f'CPU slots: fewer than {me.cpu} of {self.count} free')
             recent.append({'pid': os.getpid(), 'ram_gb': me.ram_gb, 'at': now_wall})
             try:
                 write_recent(self.directory, recent)
@@ -402,13 +425,15 @@ class _Run:
 
 
 @contextlib.contextmanager
-def acquire_slots(weight, settings, label, wait_max_s, poll_s, stream, ram_reader=None, clock=time.monotonic):
+def acquire_slots(weight, settings, label, wait_max_s, poll_s, stream, ram_reader=None, clock=time.monotonic,
+                  wait_by=None):
     """Wait for this run's turn and resources, hold them for the body, release them on any exit.
 
     weight: run_slots.Weight (cpu, ram_gb, exclusive); settings: run_slots.Settings (cpu_slots, ram_margin_gb);
     wait_max_s: seconds before orion_run.LockTimeout (0 = one try); poll_s: seconds between tries; stream: where the
     waiting messages go; ram_reader: callable giving free GB or None (default: this machine's reader); clock: monotonic
-    seconds for the deadline and the message pace."""
+    seconds for the deadline and the message pace; wait_by: a dict that receives the seconds waited per cause (module
+    docstring), or None."""
     count = settings.cpu_slots
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         raise ValueError(f'settings.cpu_slots must be an int >= 1, got {count!r}')
@@ -429,19 +454,30 @@ def acquire_slots(weight, settings, label, wait_max_s, poll_s, stream, ram_reade
         raise orion_run.LockError(str(error)) from error
     deadline = clock() + wait_max_s
     told_at = None
+    pending = None  # (cause, since): the wait not yet added to wait_by
     try:
         while True:
             try:
-                remaining = max(0.0, deadline - clock())
+                try_at = clock()
+                _charge(wait_by, pending, try_at)
+                pending = ('admission', try_at)  # until the section is entered
+                remaining = max(0.0, deadline - try_at)
                 with run_locks.admission(directory, timeout=min(run_locks.ADMISSION_TIMEOUT_S, max(remaining, poll_s))):
+                    with contextlib.suppress(Exception):  # measured only: blocked on entry, then this try got in
+                        entered = clock()
+                        if entered - try_at >= ADMISSION_CHARGE_MIN_S:
+                            _charge(wait_by, pending, entered)
+                    pending = None
                     run.try_once(_now_wall())
                 break
             except _Wait as wait:
                 reason = str(wait)
+                pending = (wait.cause, clock())
             except run_locks.AdmissionTimeout:
                 reason = (f'the admission lock {directory / run_locks.ADMISSION_FILE} is busy (another orion-run is '
                           f'deciding)')
             except run_locks.LockError as error:
+                pending = None  # an unusable lock file is not a wait
                 raise orion_run.LockError(str(error)) from error
             now = clock()
             if told_at is None or now - told_at >= MESSAGE_EVERY_S:
@@ -458,3 +494,5 @@ def acquire_slots(weight, settings, label, wait_max_s, poll_s, stream, ram_reade
         yield
     finally:
         run.release()
+        if pending is not None:  # gave up or interrupted while waiting
+            _charge(wait_by, pending, clock())

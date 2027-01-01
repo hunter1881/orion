@@ -629,3 +629,186 @@ def test_ticket_removed_by_hand_puts_every_other_ticket_ahead(monkeypatch):
     monkeypatch.setattr(run_locks, 'live_tickets', without_me)
     text = refused(1)
     assert "behind 'stranger'" in text
+
+
+# ------------------------------------------------------------------------------------------------ wait causes (wait_by)
+
+class FakeTime:
+    """An injected clock that time.sleep moves forward, so a wait of many seconds takes none."""
+
+    def __init__(self, monkeypatch):
+        self.now = 0.0
+        monkeypatch.setattr(run_admission.time, 'sleep', self.advance)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture
+def fake_time(monkeypatch):
+    return FakeTime(monkeypatch)
+
+
+def declare_recent(ram_gb):
+    """Another run admitted just now that declared `ram_gb`."""
+    run_locks.ensure_dir(run_locks.slots_dir())
+    run_admission.write_recent(run_locks.slots_dir(), [{'pid': 1, 'ram_gb': ram_gb, 'at': time.time()}])
+
+
+def waited(cpu=1, expect=None, **kwargs):
+    """The wait_by of one acquire; `expect` is the exception that must end it (None: it is admitted)."""
+    wait_by = {}
+    if expect is None:
+        with acquire(cpu, wait_by=wait_by, **kwargs):
+            pass
+    else:
+        with pytest.raises(expect):
+            with acquire(cpu, wait_by=wait_by, **kwargs):
+                pass
+    return wait_by
+
+
+TIMED_OUT = {'expect': orion_run.LockTimeout, 'wait': 10, 'poll': 4.0}  # tries at 0, 4, 8 and 10 s
+
+
+def test_wait_by_ram_when_the_live_reading_alone_is_too_low(fake_time):
+    declare_recent(3.0)  # both are short: the live reading decides
+    assert waited(ram=3.0, margin=2.0, reader=lambda: 4.9, clock=fake_time, **TIMED_OUT) == {'ram': 10.0}
+
+
+@pytest.mark.parametrize('live', [5.0, 7.0], ids=['exactly enough', 'more than enough'])
+def test_wait_by_ram_recent_when_only_the_reservation_blocks(fake_time, live):
+    declare_recent(3.0)
+    assert waited(ram=3.0, margin=2.0, reader=lambda: live, clock=fake_time, **TIMED_OUT) == {'ram_recent': 10.0}
+
+
+def test_wait_by_cpu(fake_time):
+    with run_locks.SlotSet(run_locks.slots_dir(), 12) as taken:
+        assert taken.try_take(12) is not None
+        assert waited(clock=fake_time, **TIMED_OUT) == {'cpu': 10.0}
+
+
+def test_wait_by_cpu_when_the_slots_go_between_the_count_and_the_take(fake_time, monkeypatch):
+    monkeypatch.setattr(run_locks.SlotSet, 'try_take', lambda self, k: None)
+    assert waited(clock=fake_time, **TIMED_OUT) == {'cpu': 10.0}
+
+
+@pytest.mark.parametrize('head, cpu', [({'cpu': 12, 'ram_gb': 0, 'exclusive': True}, 1),
+                                       ({'cpu': 4, 'ram_gb': 0, 'exclusive': False}, 9)],
+                         ids=['exclusive head', 'shared head'])
+def test_wait_by_queue(fake_time, holders, head, cpu):
+    assert holders('ticket', {'info': {**head, 'label': 'head', 'pid': 1}}).next()[0] == 'ticket'
+    assert waited(cpu, clock=fake_time, **TIMED_OUT) == {'queue': 10.0}
+
+
+@pytest.mark.parametrize('exclusive', [False, True])
+def test_wait_by_lock(fake_time, holders, exclusive):
+    assert holders('old').next() == ['held']
+    assert waited(exclusive=exclusive, clock=fake_time, **TIMED_OUT) == {'lock': 10.0}
+
+
+def busy_admission(monkeypatch, fake_time, error, times=1):
+    """The first `times` admission sections block 10 s and then raise `error`; later ones are the real thing."""
+    real, left = run_locks.admission, [times]
+
+    def admission(directory, timeout):
+        if left[0]:
+            left[0] -= 1
+            fake_time.advance(10.0)
+            raise error
+        return real(directory, timeout=timeout)
+
+    monkeypatch.setattr(run_locks, 'admission', admission)
+
+
+def test_wait_by_admission_counts_the_blocked_try_and_the_pause(fake_time, monkeypatch):
+    busy_admission(monkeypatch, fake_time, run_locks.AdmissionTimeout('busy'), times=2)
+    assert waited(wait=100, poll=2.0, clock=fake_time) == {'admission': 24.0}
+
+
+def test_wait_by_admission_with_a_real_busy_section(holders):
+    assert holders('admission').next() == ['held']
+    began = time.monotonic()
+    wait_by = waited(expect=orion_run.LockTimeout, wait=0.3, poll=0.1)
+    assert list(wait_by) == ['admission'] and 0.3 <= wait_by['admission'] <= time.monotonic() - began
+
+
+def test_wait_by_interrupted_inside_a_busy_admission(fake_time, monkeypatch):
+    busy_admission(monkeypatch, fake_time, KeyboardInterrupt())
+    assert waited(expect=KeyboardInterrupt, wait=100, clock=fake_time) == {'admission': 10.0}
+
+
+def test_wait_by_an_unusable_lock_file_is_not_a_wait(fake_time, monkeypatch):
+    busy_admission(monkeypatch, fake_time, run_locks.LockError('unusable'))
+    assert waited(expect=orion_run.LockError, wait=100, clock=fake_time) == {}
+
+
+def test_wait_by_follows_a_cause_that_changes_between_tries(fake_time):
+    declare_recent(3.0)
+    readings = iter([1.0, 7.0, 1.0, 1.0, 100.0])  # tries at 0, 5, 10, 15 and 20 s
+    wait_by = {}
+    with acquire(1, ram=3.0, margin=2.0, wait=100, poll=5.0, reader=lambda: next(readings), clock=fake_time,
+                 wait_by=wait_by):
+        fake_time.advance(50.0)  # the body is not a wait
+    assert wait_by == {'ram': 15.0, 'ram_recent': 5.0}
+
+
+def test_wait_by_leaves_out_only_the_time_inside_the_tries(fake_time):
+    readings = iter([1.0, 1.0, 100.0])
+
+    def slow_reader():
+        fake_time.advance(0.25)
+        return next(readings)
+
+    wait_by = waited(ram=3.0, wait=100, poll=5.0, reader=slow_reader, clock=fake_time)
+    assert wait_by == {'ram': 10.0} and fake_time.now - sum(wait_by.values()) == 3 * 0.25
+
+
+def test_wait_by_is_empty_without_a_wait(fake_time):
+    assert waited(ram=3.0, reader=lambda: 100.0, clock=fake_time) == {}
+
+
+def test_wait_by_names_the_cause_of_a_single_failed_try(fake_time):
+    assert waited(expect=orion_run.LockTimeout, ram=3.0, wait=0, reader=lambda: 1.0, clock=fake_time) == {'ram': 0.0}
+
+
+def test_wait_by_interrupted_between_tries_keeps_the_wait_so_far(fake_time, monkeypatch):
+    pauses = iter([5.0, 2.0])
+
+    def sleep(_seconds):
+        pause = next(pauses)
+        fake_time.advance(pause)
+        if pause == 2.0:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_admission.time, 'sleep', sleep)
+    assert waited(expect=KeyboardInterrupt, ram=3.0, wait=100, reader=lambda: 1.0, clock=fake_time) == {'ram': 7.0}
+    assert legacy_free_for_exclusive() and all_slots_free() and not tickets_on_disk()
+
+
+def test_wait_by_failure_never_reaches_the_run(fake_time):
+    class Broken(dict):
+        def __setitem__(self, key, value):
+            raise RuntimeError('cannot record')
+
+    readings = iter([1.0, 100.0])
+    ran = []
+    with acquire(1, ram=3.0, wait=100, reader=lambda: next(readings), clock=fake_time, wait_by=Broken()):
+        ran.append(1)
+    assert ran and not tickets_on_disk()
+
+
+@pytest.mark.parametrize('blocked, expected', [(4.0, {'admission': 4.0}), (0.05, {'admission': 0.05}), (0.049, {})],
+                         ids=['long', 'at the threshold', 'below it'])
+def test_wait_by_counts_the_time_blocked_entering_a_try_that_gets_in(fake_time, monkeypatch, blocked, expected):
+    real = run_locks.admission
+
+    def slow_admission(directory, timeout):
+        fake_time.advance(blocked)  # blocked until the section is free; then this try is admitted
+        return real(directory, timeout=timeout)
+
+    monkeypatch.setattr(run_locks, 'admission', slow_admission)
+    assert waited(clock=fake_time) == expected, 'TIME BLOCKED IN ADMISSION LOST'
